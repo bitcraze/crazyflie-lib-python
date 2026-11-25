@@ -17,6 +17,8 @@ It prints the endpoints and reads or writes a path on one of them.
 prints the changes an endpoint reports, see [Change notifications](#change-notifications).
 [examples/apiservice/stored_camera_settings.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/stored_camera_settings.py)
 stores Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
+[examples/apiservice/wifi_scan.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_scan.py)
+lets the camera deck scan for WiFi access points and prints the ones it found.
 
 ## Usage
 

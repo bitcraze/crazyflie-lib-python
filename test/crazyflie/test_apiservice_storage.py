@@ -24,6 +24,7 @@
 """
 Tests of cf.apiservice.storage and stored() against a fake store on cf:stm32.
 """
+import re
 import struct
 import threading
 import time
@@ -31,10 +32,12 @@ import unittest
 import zlib
 from unittest import mock
 
+from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
 from cflib.crazyflie.apiservice import EndpointError
+from cflib.crazyflie.apiservice import EndpointNotReadyError
 from cflib.crazyflie.apiservice import FirmwareErrno
 from cflib.crazyflie.apiservice import MessageTooLargeError
 from cflib.crazyflie.apiservice import UnexpectedResponseError
@@ -55,10 +58,13 @@ from cflib.crazyflie.apiservice_codec import Step
 from cflib.crazyflie.apiservice_codec import UnknownValue
 from cflib.crazyflie.apiservice_storage import DEFAULT_RUN_TIMEOUT
 from cflib.crazyflie.apiservice_storage import DEFAULT_STORE_TIMEOUT
+from cflib.crazyflie.apiservice_storage import path_script_name
 from cflib.crazyflie.apiservice_storage import RunResults
 from cflib.crazyflie.apiservice_storage import ScriptInfo
 from cflib.crazyflie.apiservice_storage import ScriptNotFoundError
 from cflib.crazyflie.apiservice_storage import ScriptResults
+from cflib.crazyflie.apiservice_storage import SettingNotStoredError
+from cflib.crazyflie.apiservice_storage import SettingStoreUnknownError
 from cflib.crazyflie.apiservice_storage import StepResult
 from cflib.crazyflie.apiservice_storage import stored
 from cflib.crazyflie.apiservice_storage import StoredScript
@@ -1181,6 +1187,309 @@ class TargetOnlineTest(StorageTestBase):
         self.fw.ready[CAM_ID] = True
         script.commit()
         self.assertIn(('deck:bcCam', 'b'), self.store.scripts)
+
+
+class SingleSettingTest(StorageTestBase):
+    """ApiserviceEndpoint.set(..., stored=True) and unstore()"""
+
+    NAME = 'camera.exposure'  # path_script_name('camera.exposure')
+
+    def cam_requests(self):
+        return [r for e, r in self.fw.requests if e == CAM_ID]
+
+    def test_path_script_name_is_the_path(self):
+        for path in ('camera.exposure', 'camera.auto_exposure', 'wifi.ssid', 'a', 'x' * 31):
+            with self.subTest(path=path):
+                self.assertEqual(path, path_script_name(path))
+
+    def test_path_outside_the_name_rules(self):
+        cases = [('x' * 32, 'is 32 bytes, at most 31'), ('Camera.exposure', 'can only hold a-z, 0-9, _ and .'),
+                 ('a b', 'can only hold'), ('a:b', 'can only hold'), ('', ''), ('a\tb', ''), ('déck', '')]
+        for path, rule in cases:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, re.escape(rule)):
+                    path_script_name(path)
+
+    def test_path_too_long_is_refused_before_the_live_set(self):
+        path = 'camera.' + 'x' * 25  # 32 bytes
+
+        # Test
+        with self.assertRaisesRegex(ValueError, 'stored=True.*named with the path.*at most 31.*stored\\(\\)'):
+            self.cam().set(path, 400, ValueType.U16, stored=True)
+        with self.assertRaisesRegex(ValueError, 'at most 31'):
+            self.cam().unstore(path)
+
+        # Assert: nothing applied, nothing stored
+        self.assertEqual([], self.cam_requests())
+        self.assertEqual([], self.store_requests())
+
+    def test_replaces_a_script_named_like_the_path(self):
+        # Fixture: a script recorded with stored() under the name of a path
+        cam = self.cam()
+        with stored(cam, 'camera.exposure') as script:
+            script.set('camera.auto_exposure', False)
+            script.set('camera.exposure', 100, ValueType.U16)
+
+        # Test
+        cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert
+        self.assertEqual({('deck:bcCam', 'camera.exposure'): STEP_EXPOSURE}, self.store.scripts)
+
+    def test_stored_set_applies_and_stores_one_step(self):
+        # Test
+        self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert: the live SET, then one write of a one-step script
+        self.assertEqual(encode_value(400, ValueType.U16), self.fw.values[(CAM_ID, 'camera.exposure')])
+        self.assertEqual({('deck:bcCam', self.NAME): STEP_EXPOSURE}, self.store.scripts)
+        self.assertEqual(1, len(self.writes()))
+        self.assertEqual(encode_script_id('deck:bcCam', self.NAME) + STEP_EXPOSURE,
+                         decode_value(self.writes()[0][16:]).value)
+        self.assertEqual([Step(MessageKind.SET, 'camera.exposure', 400, False, ValueType.U16)],
+                         self.sut.storage.read('deck:bcCam', self.NAME))
+
+    def test_repeat_replaces(self):
+        cam = self.cam()
+        cam.set('camera.exposure', 100, ValueType.U16, stored=True)
+        cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+        self.assertEqual({('deck:bcCam', self.NAME): STEP_EXPOSURE}, self.store.scripts)
+        self.assertEqual(2, len(self.writes()))
+
+    def test_paths_have_their_own_scripts(self):
+        cam = self.cam()
+        cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+        cam.set('camera.auto_exposure', False, stored=True)
+        # Replay order is the byte order of the names, so here of the paths
+        self.assertEqual([('deck:bcCam', 'camera.auto_exposure'), ('deck:bcCam', 'camera.exposure')],
+                         [(info.target, info.name) for info in self.sut.storage.scripts()])
+
+    def sets_and_writes(self):
+        """The SETs to the deck and the storage.write requests, in the order they were sent"""
+        order = []
+        for endpoint_id, request in self.fw.requests:
+            if endpoint_id == CAM_ID and request[0] == MessageKind.SET:
+                order.append('SET')
+            elif endpoint_id == STORE_ID and _decode_path(request, 2)[0] == 'storage.write':
+                order.append('write')
+        return order
+
+    def test_set_again_after_the_write(self):
+        # Test
+        self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert: a replay served before the write cannot leave the old value applied
+        self.assertEqual(['SET', 'write', 'SET'], self.sets_and_writes())
+        sets = [r for r in self.cam_requests() if r[0] == MessageKind.SET]
+        self.assertEqual(sets[0][2:], sets[1][2:])
+
+    def test_failed_live_set_stores_nothing(self):
+        # Fixture: the deck refuses the value
+        default = self.fw._default_endpoint
+        self.fw._default_endpoint = lambda endpoint_id, request: (
+            [(0, error(request, ApiserviceErrorCode.INVALID_VALUE, b'out of range'))] if request[0] == 0x02
+            else default(endpoint_id, request))
+
+        # Test
+        with self.assertRaises(EndpointError):
+            self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert
+        self.assertEqual(['SET'], self.sets_and_writes())
+        self.assertEqual([], self.writes())
+        self.assertEqual({}, self.store.scripts)
+
+    def test_not_ready_stores_nothing(self):
+        self.fw.ready[CAM_ID] = False
+        with self.assertRaises(EndpointNotReadyError):
+            self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+        self.assertEqual([], self.writes())
+
+    def test_store_failure_after_the_live_set(self):
+        # Fixture
+        self.store.write_error = (ApiserviceErrorCode.COMMAND_REJECTED, b'storage full')
+
+        # Test
+        with self.assertRaises(SettingNotStoredError) as cm:
+            self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert: applied live, not stored
+        self.assertEqual(encode_value(400, ValueType.U16), self.fw.values[(CAM_ID, 'camera.exposure')])
+        self.assertEqual({}, self.store.scripts)
+        self.assertEqual('camera.exposure', cm.exception.path)
+        self.assertIsInstance(cm.exception.__cause__, StoreFullError)
+        self.assertNotIsInstance(cm.exception, SettingStoreUnknownError)
+        self.assertEqual(['SET', 'write'], self.sets_and_writes())
+        self.assertIs(cm.exception.error, cm.exception.__cause__)
+        self.assertIn('camera.exposure was set but not stored', str(cm.exception))
+        self.assertIsInstance(cm.exception, ApiserviceError)
+
+    def test_store_timeout_after_the_live_set(self):
+        # Fixture: the store never answers the write
+        self.store._storage_write = lambda request, arg: HOLD
+
+        # Test
+        with mock.patch('cflib.crazyflie.apiservice_storage.DEFAULT_STORE_TIMEOUT', 0.2):
+            with self.assertRaises(SettingStoreUnknownError) as cm:
+                self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert: applied live, outcome of the write unknown
+        self.assertEqual(encode_value(400, ValueType.U16), self.fw.values[(CAM_ID, 'camera.exposure')])
+        self.assertNotIsInstance(cm.exception, SettingNotStoredError)
+        self.assertIsInstance(cm.exception, ApiserviceError)
+        self.assertIsInstance(cm.exception.__cause__, ApiserviceTimeoutError)
+        self.assertIs(cm.exception.error, cm.exception.__cause__)
+        self.assertEqual('camera.exposure', cm.exception.path)
+        self.assertRegex(str(cm.exception), 'camera.exposure was set, but whether it is stored is unknown.*'
+                                            r'storage.read\(\)')
+        self.assertEqual(['SET', 'write'], self.sets_and_writes())
+
+    def test_disconnect_during_the_store_write(self):
+        # Fixture: the link drops while the write waits for its answer
+        self.store._storage_write = lambda request, arg: HOLD
+        cam = self.cam()
+
+        def drop():
+            if wait_until(lambda: self.fw.held):
+                self.cf.connection_lost.call('radio://0/80/2M', 'lost')
+        threading.Thread(target=drop, daemon=True).start()
+
+        # Test
+        with self.assertRaises(SettingStoreUnknownError) as cm:
+            cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert
+        self.assertIsInstance(cm.exception.__cause__, ApiserviceDisconnectedError)
+
+    def test_stored_and_secret_are_keyword_only(self):
+        with self.assertRaises(TypeError):
+            self.cam().set('camera.exposure', 400, ValueType.U16, None, True)
+        with self.assertRaises(TypeError):
+            self.cam().set('wifi.psk', 'x', None, None, True, True)
+        self.assertEqual([], self.cam_requests())
+
+    def test_store_refuses_an_offline_target_after_the_live_set(self):
+        self.store.is_online = lambda target: False
+        with self.assertRaises(SettingNotStoredError) as cm:
+            self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+        self.assertIsInstance(cm.exception.__cause__, TargetOfflineError)
+
+    def test_checks_before_the_live_set(self):
+        # Fixture: a step that the store cannot take
+        self.store.max_script = 10
+
+        # Test
+        with self.assertRaises(MessageTooLargeError):
+            self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Assert: nothing applied, nothing stored
+        self.assertEqual([], self.cam_requests())
+        self.assertEqual([], self.writes())
+
+    def test_secret(self):
+        # Test
+        self.cam().set('wifi.psk', 'hunter2', stored=True, secret=True)
+
+        # Assert
+        name = path_script_name('wifi.psk')
+        steps = self.store.scripts[('deck:bcCam', name)]
+        self.assertEqual(0x01, steps[2])
+        self.assertEqual([Step(MessageKind.SET, 'wifi.psk', None, True, None)],
+                         self.sut.storage.read('deck:bcCam', name))
+        # Sent live as a plain SET
+        self.assertEqual(0x02, self.cam_requests()[0][0])
+
+    def test_secret_value_errors_are_masked(self):
+        with self.assertRaises(ValueError) as cm:
+            self.cam().set('wifi.psk', 'x' * 300, stored=True, secret=True)
+        self.assertNotIn('x' * 300, str(cm.exception))
+        self.assertEqual([], self.cam_requests())
+
+    def _refuse_sets(self, detail, after=0):
+        """The deck refuses every SET after the first `after` ones with INVALID_VALUE and detail"""
+        default = self.fw._default_endpoint
+        sets = []
+
+        def endpoint(endpoint_id, request):
+            if endpoint_id == CAM_ID and request[0] == MessageKind.SET:
+                sets.append(request)
+                if len(sets) > after:
+                    return [(0, error(request, ApiserviceErrorCode.INVALID_VALUE, detail))]
+            return default(endpoint_id, request)
+        self.fw._default_endpoint = endpoint
+
+    def test_secret_set_error_withholds_the_detail(self):
+        # Fixture: the deck repeats the value in its detail
+        self._refuse_sets(b'123456789 > max 99')
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            self.cam().set('wifi.pin', 123456789, ValueType.U32, stored=True, secret=True)
+
+        # Assert: code and path kept, detail withheld, original not chained
+        e = cm.exception
+        self.assertEqual(ApiserviceErrorCode.INVALID_VALUE, e.code)
+        self.assertNotIn('123456789', str(e))
+        self.assertNotIn('123456789', e.detail)
+        self.assertIn('wifi.pin', e.detail)
+        self.assertIn('secret', e.detail)
+        self.assertIsNone(e.__cause__)
+        self.assertIsNone(e.__context__)
+        self.assertEqual([], self.writes())
+
+    def test_secret_set_error_after_the_write_withholds_the_detail(self):
+        # Fixture: the SET after the write is refused
+        self._refuse_sets(b'value hunter2 refused', after=1)
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            self.cam().set('wifi.psk', 'hunter2', stored=True, secret=True)
+
+        # Assert
+        self.assertEqual(['SET', 'write', 'SET'], self.sets_and_writes())
+        self.assertNotIn('hunter2', str(cm.exception))
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_set_error_detail_is_kept_without_secret(self):
+        self._refuse_sets(b'123456789 > max 99')
+        with self.assertRaises(EndpointError) as cm:
+            self.cam().set('camera.exposure', 123456789, ValueType.U32, stored=True)
+        self.assertEqual('123456789 > max 99', cm.exception.detail)
+
+    def test_secret_needs_stored(self):
+        with self.assertRaisesRegex(ValueError, 'stored=True'):
+            self.cam().set('wifi.psk', 'hunter2', secret=True)
+        self.assertEqual([], self.fw.requests)
+
+    def test_plain_set_does_not_touch_the_store(self):
+        self.cam().set('camera.exposure', 400, ValueType.U16)
+        self.assertEqual([], self.store_requests())
+        self.assertEqual(1, len(self.cam_requests()))
+
+    def test_unstore(self):
+        # Fixture
+        cam = self.cam()
+        cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+
+        # Test
+        cam.unstore('camera.exposure')
+        cam.unstore('camera.exposure')
+
+        # Assert
+        self.assertEqual({}, self.store.scripts)
+        self.assertEqual(encode_script_id('deck:bcCam', self.NAME), decode_value(self.writes()[-1][16:]).value)
+
+    def test_unstore_works_while_the_target_is_offline(self):
+        # Fixture
+        cam = self.cam()
+        cam.set('camera.exposure', 400, ValueType.U16, stored=True)
+        self.store.is_online = lambda target: False
+
+        # Test
+        cam.unstore('camera.exposure')
+
+        # Assert
+        self.assertEqual({}, self.store.scripts)
 
 
 class StoreVersionTest(StorageTestBase):

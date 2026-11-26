@@ -46,9 +46,12 @@ from typing import List
 from typing import NamedTuple
 from typing import Union
 
+from .apiservice import ApiserviceDisconnectedError
 from .apiservice import ApiserviceEndpoint
 from .apiservice import ApiserviceError
 from .apiservice import ApiserviceErrorCode
+from .apiservice import ApiserviceTimeoutError
+from .apiservice import CrazyflieApiserviceError
 from .apiservice import EndpointError
 from .apiservice import FirmwareErrno
 from .apiservice import MessageTooLargeError
@@ -73,10 +76,11 @@ from .apiservice_codec import STORE_ENDPOINT_PATH
 from .apiservice_codec import ValueType
 
 __author__ = 'Bitcraze AB'
-__all__ = ['stored', 'Storage', 'StoredScript', 'Step', 'ContractTarget', 'ScriptInfo',
+__all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'ContractTarget', 'ScriptInfo',
            'StepResult', 'ScriptResults', 'RunResults', 'ScriptNotFoundError', 'TargetOfflineError',
-           'StoreFullError', 'StoreVersionError', 'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE',
-           'STORE_MAJOR', 'DEFAULT_STORE_TIMEOUT', 'DEFAULT_RUN_TIMEOUT', 'NO_ENDPOINT']
+           'StoreFullError', 'StoreVersionError', 'SettingNotStoredError', 'SettingStoreUnknownError',
+           'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'DEFAULT_STORE_TIMEOUT',
+           'DEFAULT_RUN_TIMEOUT', 'NO_ENDPOINT']
 
 # The endpoint that serves the store, the contract and the namespace it is
 # served under, and the major version of it that this library speaks. A newer
@@ -127,6 +131,37 @@ class StoreVersionError(ApiserviceError):
     """cf:stm32 does not serve a bitcraze.storage version this library speaks"""
 
 
+class SettingNotStoredError(ApiserviceError):
+    """set(..., stored=True) applied the value, but the store refused it.
+
+    The value is set on the endpoint now, but will not be set again when the
+    endpoint comes up. The store's error, for example a TargetOfflineError,
+    is in __cause__ and in error. path is the path that was set.
+    """
+
+    def __init__(self, path, error):
+        self.path = path
+        self.error = error
+        super().__init__('{} was set but not stored: {}'.format(path, error))
+
+
+class SettingStoreUnknownError(ApiserviceError):
+    """set(..., stored=True) applied the value, but the store did not answer.
+
+    The store request timed out or the link dropped: the script may still be
+    written later, since the Crazyflie serves a queued request even after the
+    client gave up. Check with storage.read() or storage.scripts(). The
+    error (an ApiserviceTimeoutError, for example) is in __cause__ and in
+    error. path is the path that was set.
+    """
+
+    def __init__(self, path, error):
+        self.path = path
+        self.error = error
+        super().__init__('{} was set, but whether it is stored is unknown ({}): check with storage.read() or '
+                         'storage.scripts()'.format(path, error))
+
+
 # Details of the COMMAND_REJECTED errors of storage.write that get their own
 # exception. The firmware documentation and the shared storage spec declare
 # them stable, so they can be matched on.
@@ -154,10 +189,10 @@ class TargetOfflineError(EndpointError):
 class StoreFullError(EndpointError):
     """The store refused to write a script: it has no slot or no bytes left for it.
 
-    Each script takes one of the store's slots (8 by default, a firmware
-    Kconfig option), and its bytes from the store budget (see
-    Storage.free()). code (COMMAND_REJECTED) and detail ('storage full') are
-    those of the EndpointError the store answered.
+    Each script, a stored setting included, takes one of the store's slots
+    (8 by default, a firmware Kconfig option), and its bytes from the store
+    budget (see Storage.free()). code (COMMAND_REJECTED) and detail
+    ('storage full') are those of the EndpointError the store answered.
     """
 
 
@@ -298,6 +333,27 @@ def _target_path(target, allow_path):
     expected = 'an ApiserviceEndpoint or an endpoint path' if allow_path else 'an ApiserviceEndpoint'
     raise TypeError('A script target must be {}, not {} (contract targets are not supported yet)'.format(
         expected, type(target).__name__))
+
+
+def path_script_name(path):
+    """The script name that set(..., stored=True) uses for path: the path itself.
+
+    The path must therefore also be a script name: a-z, 0-9, _ and ., at most
+    31 bytes. Otherwise ValueError names the rule it breaks, and the setting
+    cannot use the shortcut: record it with stored() under a name instead.
+    A script recorded with stored() under a name equal to a path is the one
+    the shortcut for that path replaces, and unstore() deletes.
+    """
+    check_step_path(path)
+    try:
+        check_script_name(path)
+    except ValueError as e:
+        error = e
+    else:
+        return path
+    # Raised outside the except block, so that it does not chain the original
+    raise ValueError('{!r} cannot be stored with stored=True, since its script is named with the path ({}); record '
+                     'it with stored() under a name instead'.format(path, error))
 
 
 def stored(endpoint, name=''):
@@ -638,9 +694,9 @@ class Storage:
 
         Each stored script costs its EEPROM size plus a few bytes of
         overhead, so a script needs a little more than its size to fit.
-        Each script also takes one of the store's script slots (8 by
-        default, a firmware Kconfig option): a write beyond them raises
-        StoreFullError even with bytes free.
+        Each script, a stored setting included, also takes one of the
+        store's script slots (8 by default, a firmware Kconfig option): a
+        write beyond them raises StoreFullError even with bytes free.
 
         Secret values count with their real bytes, here and in the store's
         storage full refusal, while scripts() and read() give their masked
@@ -656,6 +712,30 @@ class Storage:
         Read once per connection.
         """
         return self._limits(timeout)[0]
+
+    # Single settings, for ApiserviceEndpoint.set(..., stored=True) and unstore()
+
+    def _record_setting(self, endpoint, path, value, value_type, secret):
+        """A one-step script for a setting, checked but not written"""
+        script = StoredScript(self, endpoint, path_script_name(path))
+        script.set(path, value, value_type, secret=secret)
+        return script
+
+    @staticmethod
+    def _commit_setting(script, path):
+        try:
+            script.commit()
+        except (ApiserviceTimeoutError, ApiserviceDisconnectedError) as e:
+            raise SettingStoreUnknownError(path, e) from e
+        except CrazyflieApiserviceError as e:
+            if not e.outcome_known:
+                raise SettingStoreUnknownError(path, e) from e
+            raise SettingNotStoredError(path, e) from e
+        except ApiserviceError as e:
+            raise SettingNotStoredError(path, e) from e
+
+    def _unstore(self, endpoint, path, timeout):
+        self.delete(endpoint, path_script_name(path), timeout)
 
     # Helpers
 

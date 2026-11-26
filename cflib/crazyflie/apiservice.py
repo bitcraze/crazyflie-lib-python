@@ -332,15 +332,71 @@ class ApiserviceEndpoint:
             raise UnexpectedResponseError('GET {} answered kind 0x{:02x}, expected VALUE'.format(path, response.kind))
         return response.value
 
-    def set(self, path, value, value_type=None, timeout=None):
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
         """Write a path.
 
         The wire type is inferred from the value, except for int, which needs
         value_type (TypeError otherwise). See the Values section of the docs.
+
+        With stored=True the value is also stored in the Crazyflie (API
+        storage), so it is set again each time the endpoint comes up: once
+        the SET has succeeded, a one-step script holding it is written under
+        the path as script name (path_script_name()), replacing an earlier
+        one, and then the SET is sent again, since a replay running in the
+        store could have set the old stored value in between. The path must
+        be a valid script name (a-z, 0-9, _ and ., at most 31 bytes) and the
+        step must fit the store's limits, both checked before the first SET
+        is sent (ValueError, MessageTooLargeError); a failed SET stores
+        nothing. When the store refuses the script, SettingNotStoredError is
+        raised: the value is applied but not stored. When the store request
+        times out or the link drops, SettingStoreUnknownError is raised: the
+        value is applied, and the script may or may not be written. timeout
+        is for each SET; the store request uses DEFAULT_STORE_TIMEOUT.
+        secret=True, only with stored=True, masks the value when the script
+        is read back (its content, not its length: see Storage.free()), and
+        withholds the endpoint's detail from the EndpointError of a refused
+        SET, since it can repeat the value. stored and secret are
+        keyword-only.
         """
-        response = self._call(build_set(0, path, value, value_type), timeout)
+        if secret and not stored:
+            raise ValueError('secret=True only applies to a stored value: pass stored=True too')
+        script = None
+        if stored:
+            # First, so that a secret value is checked without showing it in errors
+            script = self._apiservice.storage._record_setting(self, path, value, value_type, secret)
+        self._set(path, value, value_type, timeout, secret)
+        if script is not None:
+            self._apiservice.storage._commit_setting(script, path)
+            # A replay running in the store when the first SET landed can set
+            # the old stored value after it. The store serves the write only
+            # after that replay, so this SET comes last.
+            self._set(path, value, value_type, timeout, secret)
+
+    def _set(self, path, value, value_type, timeout, secret=False):
+        withheld = None
+        try:
+            response = self._call(build_set(0, path, value, value_type), timeout)
+        except EndpointError as e:
+            # The detail can repeat the value (e.g. "%lld > max %lld")
+            if not secret or not e.detail:
+                raise
+            withheld = e.code
+        if withheld is not None:
+            # Raised outside the except clause, so that the original error,
+            # and its detail, is not kept as __context__
+            raise EndpointError(withheld, 'detail withheld, the value of {} is secret'.format(path))
         if response.kind != MessageKind.OK:
             raise UnexpectedResponseError('SET {} answered kind 0x{:02x}, expected OK'.format(path, response.kind))
+
+    def unstore(self, path, timeout=None):
+        """Delete the value stored for path by set(..., stored=True).
+
+        Not an error when nothing is stored for path. Works whether or not
+        the endpoint is online. timeout defaults to DEFAULT_STORE_TIMEOUT.
+        After a timeout the script may or may not be deleted: check with
+        storage.scripts().
+        """
+        self._apiservice.storage._unstore(self, path, timeout)
 
     def cmd(self, path, arg=NO_ARG, arg_type=None, timeout=None):
         """Run a command, with an optional argument. Returns its value, or None for OK."""

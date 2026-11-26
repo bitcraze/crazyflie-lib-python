@@ -30,8 +30,11 @@ It contains:
 * the API Service value encoding (type, len, data TLV) and its checks,
 * builders for GET, SET and CMD requests and a parser for responses,
 * a decoder for NOTIFY messages,
-* the fragmenter and reassembler used on the tunnel channel (channel 2).
+* the fragmenter and reassembler used on the tunnel channel (channel 2),
+* the encodings of API storage (bitcraze.storage): script IDs, steps, and the
+  answers of storage.list, storage.read, storage.run and storage.results.
 """
+import re
 import struct
 from enum import IntEnum
 from typing import NamedTuple
@@ -44,7 +47,12 @@ __all__ = ['ValueType', 'TypedValue', 'UnknownValue', 'MessageKind',
            'MalformedValueError', 'NO_ARG', 'encode_value', 'decode_value',
            'encode_path', 'build_get', 'build_set', 'build_cmd',
            'parse_response', 'decode_notify', 'fragment', 'Reassembler',
-           'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE']
+           'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
+           'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_SCRIPT_NAME',
+           'check_script_name', 'check_step_path', 'ContractTarget', 'script_id_of',
+           'encode_script_id', 'decode_script_id', 'decode_schema_modules', 'encode_step', 'decode_step',
+           'decode_steps',
+           'encode_script', 'decode_script_list', 'decode_read', 'decode_results']
 
 # Bytes of message carried by one channel 2 packet, after the header byte
 FRAGMENT_PAYLOAD_SIZE = 29
@@ -480,3 +488,300 @@ class Reassembler:
             self._expected = 0
             return message
         return None
+
+
+# API storage (contract bitcraze.storage on endpoint cf:stm32)
+
+# Step flags bit 0: the value is secret and is masked on read-back
+STEP_SECRET = 0x01
+# The endpoint that serves the store. Scripts cannot target it.
+STORE_ENDPOINT_PATH = 'cf:stm32'
+# Longest endpoint path a script ID can hold
+MAX_TARGET_PATH = 27
+# Longest script name, in bytes, for new scripts. A validation limit, not a
+# wire one: script IDs from the store are decoded whatever their name length.
+MAX_SCRIPT_NAME = 31
+
+_TARGET_ENDPOINT = 0x00
+_TARGET_CONTRACT = 0x01
+_SCRIPT_NAME_RE = re.compile(r'[a-z0-9_.]*\Z')
+_STEP_KINDS = (MessageKind.SET, MessageKind.CMD)
+_LIST_RECORD_TAIL = struct.Struct('<IH')
+_RESULT_RECORD = struct.Struct('<BBBB')
+
+
+class Step(NamedTuple):
+    """One step of a stored script.
+
+    kind is MessageKind.SET or MessageKind.CMD. value is the plain Python
+    value, or NO_ARG for a CMD without argument. value_type is the wire type
+    of the value, None for NO_ARG. A secret step with a value, read back from
+    the store, has value and value_type None: the store never gives secret
+    values back. A secret CMD without argument reads back as NO_ARG.
+    """
+    kind: int
+    path: str
+    value: object
+    secret: bool = False
+    value_type: Optional[Union[ValueType, int]] = None
+
+    def _value_text(self):
+        # A secret value is never shown, whether it is known or masked
+        return '<secret>' if self.secret else repr(self.value)
+
+    def __str__(self):
+        if self.kind == MessageKind.SET:
+            text = 'SET {} = '.format(self.path)
+        else:
+            text = 'CMD {}'.format(self.path)
+            if self.value is not NO_ARG:
+                text += ' '
+        if self.value is not NO_ARG:
+            text += self._value_text()
+            if isinstance(self.value_type, ValueType) and self.value_type in _INT_FORMATS:
+                text += ' ({})'.format(self.value_type.name)
+        if self.secret:
+            text += ' [secret]'
+        return text
+
+    def __repr__(self):
+        value = repr(self.value) if self.value is NO_ARG else self._value_text()
+        return 'Step(kind={!r}, path={!r}, value={}, secret={!r}, value_type={!r})'.format(
+            self.kind, self.path, value, self.secret, self.value_type)
+
+
+class ContractTarget(NamedTuple):
+    """A contract target of a script: every endpoint that serves this contract.
+
+    This library cannot write scripts for contract targets yet, but decodes
+    them in what the store lists and reports.
+    """
+    contract_id: str
+    major: int
+    minor: int
+
+    def __str__(self):
+        return 'contract {}@{}.{}'.format(self.contract_id, self.major, self.minor)
+
+
+def check_script_name(name):
+    """Check the name of a new script: [a-z0-9_.], at most 31 bytes. '' is the default script."""
+    if not isinstance(name, str):
+        raise TypeError('Script name must be a str')
+    if not _SCRIPT_NAME_RE.match(name):
+        raise ValueError('Script name {!r} can only hold a-z, 0-9, _ and .'.format(name))
+    if len(name) > MAX_SCRIPT_NAME:
+        raise ValueError('Script name {!r} is {} bytes, at most {}'.format(name, len(name), MAX_SCRIPT_NAME))
+
+
+def check_step_path(path):
+    """Check the path of a stored step: printable ASCII (0x20..0x7e). Raises ValueError."""
+    encode_path(path)
+    if any(not 0x20 <= ord(c) <= 0x7e for c in path):
+        raise ValueError('Step path {!r} must be printable ASCII'.format(path))
+
+
+def encode_script_id(target, name=''):
+    """Encode the script ID of the script name of endpoint path target.
+
+    target must be printable ASCII (0x20..0x7e), 1 to 27 bytes, and not the
+    store's own endpoint cf:stm32. Raises ValueError otherwise.
+    """
+    check_script_name(name)
+    path = encode_path(target)
+    if len(path) - 1 > MAX_TARGET_PATH:
+        raise ValueError('Endpoint path {!r} is longer than {} bytes'.format(target, MAX_TARGET_PATH))
+    if any(c < 0x20 or c > 0x7e for c in path[1:]):
+        raise ValueError('Endpoint path {!r} must be printable ASCII'.format(target))
+    if target == STORE_ENDPOINT_PATH:
+        raise ValueError('Scripts cannot target the store itself ({})'.format(STORE_ENDPOINT_PATH))
+    return script_id_of(target, name)
+
+
+def script_id_of(target, name):
+    """The script ID bytes of a decoded (target, name), endpoint or contract target.
+
+    Unlike encode_script_id() it does not check the rules for new scripts.
+    """
+    name = name.encode('ascii')
+    if isinstance(target, ContractTarget):
+        contract_id = target.contract_id.encode('ascii')
+        head = bytes((_TARGET_CONTRACT, len(contract_id))) + contract_id + bytes((target.major, target.minor))
+    else:
+        head = bytes((_TARGET_ENDPOINT,)) + encode_path(target)
+    return head + bytes((len(name),)) + name
+
+
+def decode_script_id(buf, offset=0):
+    """Decode the script ID at offset. Returns (target, name, offset after it).
+
+    target is the endpoint path, or a ContractTarget for a contract target:
+    [0x01, id_len, contract_id, major, minor, name_len, name]. Any other
+    target type cannot be delimited and is malformed. The name and target
+    rules for new scripts are not checked: a newer firmware may allow longer
+    names or other characters, and its scripts still decode.
+    """
+    buf = bytes(buf)
+    if offset >= len(buf):
+        raise MalformedValueError('Script ID is missing')
+    # This contract target layout is the planned one, recorded in the shared
+    # storage spec; the firmware does not write contract targets yet.
+    if buf[offset] == _TARGET_CONTRACT:
+        contract_id, offset = _decode_path(buf, offset + 1)
+        if offset + 2 > len(buf):
+            raise MalformedValueError('Contract target {} ends before its version'.format(contract_id))
+        target = ContractTarget(contract_id, buf[offset], buf[offset + 1])
+        offset += 2
+    elif buf[offset] == _TARGET_ENDPOINT:
+        target, offset = _decode_path(buf, offset + 1)
+    else:
+        raise MalformedValueError('Script ID has unknown target type 0x{:02x}'.format(buf[offset]))
+    if offset >= len(buf):
+        raise MalformedValueError('Script ID ends before its name length')
+    name_len = buf[offset]
+    end = offset + 1 + name_len
+    if end > len(buf):
+        raise MalformedValueError('Script name len {} extends past the message'.format(name_len))
+    try:
+        name = buf[offset + 1:end].decode('ascii')
+    except UnicodeDecodeError:
+        raise MalformedValueError('Script name is not ASCII') from None
+    return target, name, end
+
+
+def decode_schema_modules(buf):
+    """Decode a meta.schema_modules value.
+
+    Returns a list of (namespace, contract_id, major, minor): count, then
+    [ns_len, ns, id_len, id, major, minor] per module.
+    """
+    buf = bytes(buf)
+    if not buf:
+        raise MalformedValueError('meta.schema_modules is empty')
+    modules = []
+    offset = 1
+    for _ in range(buf[0]):
+        namespace, offset = _decode_path(buf, offset)
+        contract_id, offset = _decode_path(buf, offset)
+        if offset + 2 > len(buf):
+            raise MalformedValueError('Schema module {} ends before its version'.format(contract_id))
+        modules.append((namespace, contract_id, buf[offset], buf[offset + 1]))
+        offset += 2
+    if offset != len(buf):
+        raise MalformedValueError('{} bytes after the schema modules'.format(len(buf) - offset))
+    return modules
+
+
+def encode_step(request):
+    """Encode a step from its API Service request (SET or CMD).
+
+    Byte 1 of the request holds the step flags (STEP_SECRET), as build_set()
+    and build_cmd() put it with request_id=flags.
+    """
+    request = bytes(request)
+    check_step_path(decode_step(request).path)
+    if len(request) > 0xff:
+        raise ValueError('Step is {} bytes, a step holds at most 255'.format(len(request)))
+    return bytes((len(request),)) + request
+
+
+def decode_step(request, mask_secret=False):
+    """Decode a step from its bytes after the len byte (kind .. end of TLV).
+
+    With mask_secret, the value of a secret step comes back as None, as the
+    store gives it on read-back (it replaces the TLV by a null TLV). A secret
+    CMD without argument has nothing to mask and keeps NO_ARG.
+    """
+    request = bytes(request)
+    if len(request) < 3:
+        raise MalformedValueError('Step is shorter than kind, flags and path')
+    kind, flags = request[0], request[1]
+    if kind not in _STEP_KINDS:
+        raise MalformedValueError('Step kind 0x{:02x} is not SET or CMD'.format(kind))
+    if flags & ~STEP_SECRET:
+        raise MalformedValueError('Step flags 0x{:02x} have unknown bits'.format(flags))
+    secret = bool(flags & STEP_SECRET)
+    path, offset = _decode_path(request, 2)
+    if offset == len(request):
+        if kind == MessageKind.SET:
+            raise MalformedValueError('SET step {} has no value'.format(path))
+        typed = None
+    else:
+        typed, end = _decode_tlv(request, offset)
+        if end != len(request):
+            raise MalformedValueError('{} bytes after the value of step {}'.format(len(request) - end, path))
+    kind = MessageKind(kind)
+    if typed is None:
+        return Step(kind, path, NO_ARG, secret, None)
+    if secret and mask_secret:
+        return Step(kind, path, None, True, None)
+    return Step(kind, path, typed.value, secret, typed.type)
+
+
+def decode_steps(buf, mask_secret=True):
+    """Decode a sequence of steps, as storage.read gives them"""
+    buf = bytes(buf)
+    steps = []
+    offset = 0
+    while offset < len(buf):
+        end = offset + 1 + buf[offset]
+        if end > len(buf):
+            raise MalformedValueError('Step len {} extends past the steps'.format(buf[offset]))
+        steps.append(decode_step(buf[offset + 1:end], mask_secret))
+        offset = end
+    return steps
+
+
+def encode_script(target, name, steps):
+    """The storage.write argument: script ID followed by the steps bytes"""
+    return encode_script_id(target, name) + bytes(steps)
+
+
+def decode_script_list(buf):
+    """Decode a storage.list answer. Returns a list of (target, name, crc, size)."""
+    buf = bytes(buf)
+    records = []
+    offset = 0
+    while offset < len(buf):
+        target, name, offset = decode_script_id(buf, offset)
+        if offset + _LIST_RECORD_TAIL.size > len(buf):
+            raise MalformedValueError('storage.list record for {} is cut short'.format(target))
+        crc, size = _LIST_RECORD_TAIL.unpack_from(buf, offset)
+        offset += _LIST_RECORD_TAIL.size
+        records.append((target, name, crc, size))
+    return records
+
+
+def decode_read(buf):
+    """Decode a storage.read answer. Returns (crc, list of Step), secret values masked.
+
+    The CRC covers the steps as returned (masked); Storage.read() checks it.
+    """
+    buf = bytes(buf)
+    if len(buf) < 4:
+        raise MalformedValueError('storage.read answer is shorter than its CRC')
+    crc = struct.unpack_from('<I', buf)[0]
+    return crc, decode_steps(buf[4:])
+
+
+def decode_results(buf):
+    """Decode results groups (storage.run, storage.results).
+
+    Returns a list of (target, name, records), with records a list of
+    (step, endpoint_id, status, api_error) tuples.
+    """
+    buf = bytes(buf)
+    groups = []
+    offset = 0
+    while offset < len(buf):
+        target, name, offset = decode_script_id(buf, offset)
+        if offset >= len(buf):
+            raise MalformedValueError('Results of {} end before their count'.format(target))
+        count = buf[offset]
+        offset += 1
+        if offset + count * _RESULT_RECORD.size > len(buf):
+            raise MalformedValueError('Results of {} are cut short'.format(target))
+        records = [_RESULT_RECORD.unpack_from(buf, offset + i * _RESULT_RECORD.size) for i in range(count)]
+        offset += count * _RESULT_RECORD.size
+        groups.append((target, name, records))
+    return groups

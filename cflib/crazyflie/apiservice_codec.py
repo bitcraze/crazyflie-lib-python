@@ -32,7 +32,6 @@ It contains:
 * a decoder for NOTIFY messages,
 * the fragmenter and reassembler used on the tunnel channel (channel 2).
 """
-import ipaddress
 import struct
 from enum import IntEnum
 from typing import NamedTuple
@@ -80,7 +79,6 @@ class ValueType(IntEnum):
     I64 = 0x17
     STRING = 0x20
     BYTES = 0x21
-    IPV4 = 0x22
 
 
 class MessageKind(IntEnum):
@@ -164,7 +162,7 @@ for _t, _f in _INT_FORMATS.items():
     else:
         _INT_RANGES[_t] = (-(1 << (_bits - 1)), (1 << (_bits - 1)) - 1)
 
-_FIXED_LENGTHS = {ValueType.NULL: 0, ValueType.BOOL: 1, ValueType.IPV4: 4}
+_FIXED_LENGTHS = {ValueType.NULL: 0, ValueType.BOOL: 1}
 _FIXED_LENGTHS.update({t: struct.calcsize(f) for t, f in _INT_FORMATS.items()})
 
 _MAX_TLV_DATA = 0xff
@@ -195,8 +193,6 @@ def _infer_type(value):
         return ValueType.STRING
     if isinstance(value, (bytes, bytearray)):
         return ValueType.BYTES
-    if isinstance(value, ipaddress.IPv4Address):
-        return ValueType.IPV4
     raise TypeError('Cannot send a {} as an API Service value'.format(type(value).__name__))
 
 
@@ -204,9 +200,9 @@ def encode_value(value, value_type=None):
     """Encode one value as a type, len, data TLV.
 
     Without value_type the wire type is inferred from the Python type: None,
-    bool, str, bytes, bytearray, ipaddress.IPv4Address and UnknownValue. An int
-    has no inferred type and raises TypeError. With value_type the value must
-    fit the type, or ValueError is raised.
+    bool, str, bytes, bytearray and UnknownValue. An int has no inferred type
+    and raises TypeError. With value_type the value must fit the type, or
+    ValueError is raised.
     """
     if isinstance(value, UnknownValue):
         if value_type is not None and value_type != value.type_code:
@@ -244,17 +240,10 @@ def encode_value(value, value_type=None):
             raise TypeError('ValueType.STRING takes a str')
         return _tlv(value_type, _encode_string(value))
 
-    if value_type == ValueType.BYTES:
-        if not isinstance(value, (bytes, bytearray)):
-            raise TypeError('ValueType.BYTES takes bytes or bytearray')
-        return _tlv(value_type, bytes(value))
-
-    # ValueType.IPV4
-    if isinstance(value, str):
-        value = ipaddress.IPv4Address(value)
-    if not isinstance(value, ipaddress.IPv4Address):
-        raise TypeError('ValueType.IPV4 takes an ipaddress.IPv4Address')
-    return _tlv(value_type, value.packed)
+    # ValueType.BYTES
+    if not isinstance(value, (bytes, bytearray)):
+        raise TypeError('ValueType.BYTES takes bytes or bytearray')
+    return _tlv(value_type, bytes(value))
 
 
 def _decode_tlv(buf, offset):
@@ -293,10 +282,8 @@ def _decode_tlv(buf, offset):
             value = data.decode('utf-8')
         except UnicodeDecodeError as e:
             raise MalformedValueError('String value is not valid UTF-8: {}'.format(e)) from None
-    elif value_type == ValueType.BYTES:
+    else:  # ValueType.BYTES
         value = data
-    else:  # ValueType.IPV4
-        value = ipaddress.IPv4Address(data)
 
     return TypedValue(value_type, value), end
 

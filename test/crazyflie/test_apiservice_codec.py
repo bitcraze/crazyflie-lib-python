@@ -63,7 +63,6 @@ class ValueRoundTripTest(unittest.TestCase):
         (ValueType.STRING, 'hé', b'\x20\x03h\xc3\xa9'),
         (ValueType.BYTES, b'', b'\x21\x00'),
         (ValueType.BYTES, b'\x00\xff', b'\x21\x02\x00\xff'),
-        (ValueType.IPV4, ipaddress.IPv4Address('192.168.4.1'), b'\x22\x04\xc0\xa8\x04\x01'),
     ]
 
     def test_every_type_round_trips(self):
@@ -86,7 +85,6 @@ class ValueRoundTripTest(unittest.TestCase):
             ('abc', ValueType.STRING),
             (b'abc', ValueType.BYTES),
             (bytearray(b'abc'), ValueType.BYTES),
-            (ipaddress.IPv4Address('10.0.0.1'), ValueType.IPV4),
         ]
         for value, expected_type in cases:
             with self.subTest(value=value):
@@ -95,8 +93,10 @@ class ValueRoundTripTest(unittest.TestCase):
     def test_bytes_decode_as_bytes(self):
         self.assertEqual(TypedValue(ValueType.BYTES, b'abc'), decode_value(encode_value(bytearray(b'abc'))))
 
-    def test_ipv4_from_str_with_explicit_type(self):
-        self.assertEqual(b'\x22\x04\x0a\x00\x00\x01', encode_value('10.0.0.1', ValueType.IPV4))
+    def test_former_ipv4_type_decodes_to_unknown_value(self):
+        # 0x22 was ipv4, removed from the protocol
+        self.assertEqual(TypedValue(0x22, UnknownValue(0x22, b'\xc0\xa8\x04\x01')),
+                         decode_value(b'\x22\x04\xc0\xa8\x04\x01'))
 
     def test_value_type_as_plain_int(self):
         self.assertEqual(b'\x12\x02\x01\x00', encode_value(1, 0x12))
@@ -125,6 +125,10 @@ class EncodeChecksTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             encode_value(1.5)
 
+    def test_ipv4_address_raises_type_error(self):
+        with self.assertRaisesRegex(TypeError, 'IPv4Address'):
+            encode_value(ipaddress.IPv4Address('10.0.0.1'))
+
     def test_range_checks_on_explicit_types(self):
         cases = [
             (ValueType.U8, -1), (ValueType.U8, 256), (ValueType.U8, 300),
@@ -142,7 +146,7 @@ class EncodeChecksTest(unittest.TestCase):
     def test_wrong_python_type_for_explicit_type(self):
         cases = [
             (ValueType.U8, '1'), (ValueType.NULL, 0), (ValueType.BOOL, 'yes'),
-            (ValueType.STRING, b'abc'), (ValueType.BYTES, 'abc'), (ValueType.IPV4, 1),
+            (ValueType.STRING, b'abc'), (ValueType.BYTES, 'abc'),
         ]
         for value_type, value in cases:
             with self.subTest(type=value_type, value=value):
@@ -176,7 +180,6 @@ class DecodeChecksTest(unittest.TestCase):
         ('u16 too short', b'\x12\x01\x00'),
         ('i32 too short', b'\x15\x03\x00\x00\x00'),
         ('u64 too short', b'\x16\x04\x00\x00\x00\x00'),
-        ('ipv4 too short', b'\x22\x03\x01\x02\x03'),
         ('string not UTF-8', b'\x20\x02\xc3\x28'),
         ('string with NUL', b'\x20\x03a\x00b'),
         ('trailing bytes', b'\x10\x01\x00\x00'),

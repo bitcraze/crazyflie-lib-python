@@ -139,13 +139,11 @@ say which one.
 | u8, i8, u16, i16, u32, i32, u64, i64 | `int` | never: pass `value_type`, or `TypeError` |
 | string | `str` | `str` |
 | bytes | `bytes` | `bytes`, `bytearray` |
-| ipv4 | `ipaddress.IPv4Address` | `IPv4Address` |
 | unknown type code | `UnknownValue(type_code, data)` | `UnknownValue`, sent as is |
 
 * `ValueType` is an `IntEnum` of the API Service type codes: `ValueType.U8`, `ValueType.STRING` and so on.
 * `TypedValue` is a `NamedTuple(type, value)`, returned by `get_typed()` for callers who need to know the width.
-* With an explicit `value_type` the value must fit: `ValueType.U8` with 300 raises `ValueError` before anything
-  is sent. With `ValueType.IPV4`, a string such as `'192.168.4.1'` is accepted too.
+* With an explicit `value_type` the value must fit: `ValueType.U8` with 300 raises `ValueError` before anything is sent.
 * Strings are UTF-8 without NUL bytes, and a value holds at most 255 bytes.
 * Received values are checked against the API Service encoding rules: exact length for fixed-size types, bool 0 or 1,
   valid UTF-8 without NUL. A violation raises `MalformedValueError`.

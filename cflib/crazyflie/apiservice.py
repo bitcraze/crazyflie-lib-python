@@ -45,7 +45,6 @@ import struct
 import time
 import zlib
 from enum import IntEnum
-from ipaddress import IPv4Address
 from threading import Event
 from threading import Lock
 from threading import Semaphore
@@ -106,7 +105,7 @@ EVENT_NOTIFY_LOST = 0x01
 
 _ENDPOINT_READY = 1
 
-ValueTypes = Union[None, bool, int, str, bytes, IPv4Address, UnknownValue]
+ValueTypes = Union[None, bool, int, str, bytes, UnknownValue]
 
 
 class FirmwareErrno(IntEnum):

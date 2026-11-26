@@ -80,8 +80,6 @@ def parse_value(text, value_type):
         return text
     if value_type == ValueType.BYTES:
         return bytes.fromhex(text)
-    if value_type == ValueType.IPV4:
-        return text
     # Integer types
     return int(text, 0)
 

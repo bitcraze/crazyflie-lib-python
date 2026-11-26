@@ -1,0 +1,1339 @@
+# -*- coding: utf-8 -*-
+#
+#     ||          ____  _ __
+#  +------+      / __ )(_) /_______________ _____  ___
+#  | 0xBC |     / __  / / __/ ___/ ___/ __ `/_  / / _ \
+#  +------+    / /_/ / / /_/ /__/ /  / /_/ / / /_/  __/
+#   ||  ||    /_____/_/\__/\___/_/   \__,_/ /___/\___/
+#
+#  Copyright (C) 2026 Bitcraze AB
+#
+#  Crazyflie Nano Quadcopter Client
+#
+#  This program is free software; you can redistribute it and/or
+#  modify it under the terms of the GNU General Public License
+#  as published by the Free Software Foundation; either version 2
+#  of the License, or (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+"""
+Tests of cf.apiservice.storage and stored() against a fake store on cf:stm32.
+"""
+import struct
+import threading
+import time
+import unittest
+import zlib
+from unittest import mock
+
+from cflib.crazyflie.apiservice import ApiserviceError
+from cflib.crazyflie.apiservice import ApiserviceErrorCode
+from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import EndpointError
+from cflib.crazyflie.apiservice import FirmwareErrno
+from cflib.crazyflie.apiservice import MessageTooLargeError
+from cflib.crazyflie.apiservice import UnexpectedResponseError
+from cflib.crazyflie.apiservice import UnknownEndpointError
+from cflib.crazyflie.apiservice import ValueType
+from cflib.crazyflie.apiservice_codec import _decode_path
+from cflib.crazyflie.apiservice_codec import build_cmd
+from cflib.crazyflie.apiservice_codec import ContractTarget
+from cflib.crazyflie.apiservice_codec import decode_script_id
+from cflib.crazyflie.apiservice_codec import decode_steps
+from cflib.crazyflie.apiservice_codec import decode_value
+from cflib.crazyflie.apiservice_codec import encode_script_id
+from cflib.crazyflie.apiservice_codec import encode_value
+from cflib.crazyflie.apiservice_codec import MessageKind
+from cflib.crazyflie.apiservice_codec import NO_ARG
+from cflib.crazyflie.apiservice_codec import script_id_of
+from cflib.crazyflie.apiservice_codec import Step
+from cflib.crazyflie.apiservice_codec import UnknownValue
+from cflib.crazyflie.apiservice_storage import DEFAULT_RUN_TIMEOUT
+from cflib.crazyflie.apiservice_storage import DEFAULT_STORE_TIMEOUT
+from cflib.crazyflie.apiservice_storage import RunResults
+from cflib.crazyflie.apiservice_storage import ScriptInfo
+from cflib.crazyflie.apiservice_storage import ScriptNotFoundError
+from cflib.crazyflie.apiservice_storage import ScriptResults
+from cflib.crazyflie.apiservice_storage import StepResult
+from cflib.crazyflie.apiservice_storage import stored
+from cflib.crazyflie.apiservice_storage import StoredScript
+from cflib.crazyflie.apiservice_storage import StoreFullError
+from cflib.crazyflie.apiservice_storage import StoreVersionError
+from cflib.crazyflie.apiservice_storage import TargetOfflineError
+from test.crazyflie.test_apiservice import ApiserviceTestBase
+from test.crazyflie.test_apiservice import error
+from test.crazyflie.test_apiservice import HOLD
+from test.crazyflie.test_apiservice import ok
+from test.crazyflie.test_apiservice import value
+from test.crazyflie.test_apiservice import wait_until
+
+STORE_ID = 0
+CAM_ID = 1
+
+# Golden vectors of the spec
+STEP_AUTO_EXPOSURE = bytes.fromhex('1a020014' + b'camera.auto_exposure'.hex() + '010100')
+STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001')
+
+
+class FakeStore:
+    """The storage.* paths of cf:stm32, as the storage slice spec describes them"""
+
+    def __init__(self):
+        self.max_script = 180
+        self.budget = 1024
+        # Records per storage.list answer, small to test paging
+        self.page = 2
+        # (target, name) -> steps bytes
+        self.scripts = {}
+        # (target, name) -> list of (step, endpoint_id, status, api_error) a run gives;
+        # without an entry every step is OK on endpoint 1
+        self.outcomes = {}
+        self.last_results = {}
+        self.write_error = None
+        # Whether an endpoint path is registered and ready: writes and deletes need it
+        self.is_online = lambda target: True
+        # Hold storage.run; while it is held (running), the store answers nothing else
+        self.hold_run = False
+        self.running = False
+        # meta.schema_modules: count, then [ns_len, ns, id_len, id, major, minor]
+        self.schema_modules = b'\x01\x07storage\x10bitcraze.storage\x00\x01'
+        # Added to the CRC storage.read gives, to test the check
+        self.crc_offset = 0
+        # Capacity of a reply: run-all leaves out the groups that do not fit
+        self.response_limit = 252
+
+    def handle(self, request):
+        kind = request[0]
+        path, offset = _decode_path(request, 2)
+        arg = decode_value(request[offset:]).value if offset < len(request) else NO_ARG
+        if kind == MessageKind.GET:
+            if path == 'meta.schema_modules':
+                return value(request, encode_value(self.schema_modules))
+            if path == 'storage.free':
+                used = sum(len(s) for s in self.scripts.values())
+                return value(request, encode_value(self.budget - used, ValueType.U16))
+            if path == 'storage.max_script':
+                return value(request, encode_value(self.max_script, ValueType.U16))
+            if path == 'storage.count':
+                return value(request, encode_value(len(self.scripts), ValueType.U8))
+        elif kind == MessageKind.CMD:
+            handler = getattr(self, '_' + path.replace('.', '_'), None)
+            if handler is not None and path.startswith('storage.'):
+                return handler(request, arg)
+        return error(request, ApiserviceErrorCode.UNKNOWN_PATH, b'no such path')
+
+    def _ordered(self):
+        # Endpoint targets in path byte order, then name order (contract targets after them)
+        def key(item):
+            target, name = item[0]
+            if isinstance(target, ContractTarget):
+                return (1, target.contract_id.encode(), name.encode())
+            return (0, target.encode(), name.encode())
+        return sorted(self.scripts.items(), key=key)
+
+    @staticmethod
+    def _script(arg):
+        target, name, end = decode_script_id(arg)
+        return (target, name), arg[end:]
+
+    @staticmethod
+    def masked(steps):
+        """The steps as storage.read returns them: secret TLVs replaced by a null TLV"""
+        masked = b''
+        offset = 0
+        while offset < len(steps):
+            step = steps[offset + 1:offset + 1 + steps[offset]]
+            offset += 1 + steps[offset]
+            path_end = 3 + step[2]
+            if step[1] & 0x01 and len(step) > path_end:
+                step = step[:path_end] + b'\x00\x00'
+            masked += bytes((len(step),)) + step
+        return masked
+
+    def _storage_list(self, request, first):
+        # CRC and size of the masked steps
+        records = [(key, self.masked(steps)) for key, steps in self._ordered()[first:first + self.page]]
+        data = b''.join(script_id_of(*key) + struct.pack('<IH', zlib.crc32(steps), len(steps))
+                        for key, steps in records)
+        return value(request, encode_value(data))
+
+    def _storage_read(self, request, arg):
+        key, _ = self._script(arg)
+        masked = self.masked(self.scripts.get(key, b''))
+        crc = (zlib.crc32(masked) + self.crc_offset) & 0xffffffff
+        return value(request, encode_value(struct.pack('<I', crc) + masked))
+
+    def _storage_write(self, request, arg):
+        if self.write_error is not None:
+            return error(request, *self.write_error)
+        key, steps = self._script(arg)
+        # Same order of checks as the firmware: a delete is accepted whether
+        # or not the target is online; a write with steps needs it online
+        if steps:
+            if len(steps) > self.max_script:
+                return error(request, ApiserviceErrorCode.INVALID_VALUE, b'script too large')
+            decode_steps(steps)
+            if not self.is_online(key[0]):
+                return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+            self.scripts[key] = steps
+        else:
+            self.scripts.pop(key, None)
+        return ok(request)
+
+    def _run_one(self, key):
+        records = self.outcomes.get(key)
+        if records is None:
+            records = [(i, CAM_ID, 0, 0) for i in range(len(decode_steps(self.scripts.get(key, b''))))]
+        self.last_results[key] = records
+        return self._group(key, records)
+
+    @staticmethod
+    def _group(key, records):
+        return script_id_of(*key) + bytes((len(records),)) + b''.join(bytes(r) for r in records)
+
+    def _storage_run(self, request, arg):
+        if self.hold_run:
+            self.running = True
+            return HOLD
+        if arg is NO_ARG:
+            data = b''
+            for group in [self._run_one(key) for key, _ in self._ordered()]:
+                if len(data) + len(group) > self.response_limit:
+                    break
+                data += group
+        else:
+            key, _ = self._script(arg)
+            data = self._run_one(key) if key in self.scripts else self._group(key, [])
+        return value(request, encode_value(data))
+
+    def _storage_results(self, request, arg):
+        key, _ = self._script(arg)
+        return value(request, encode_value(self._group(key, self.last_results.get(key, []))))
+
+
+class StorageTestBase(ApiserviceTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.store = FakeStore()
+        # Online: in the catalog and ready, like the router of the firmware
+        self.store.is_online = lambda target: target in self.fw.paths and self.fw.ready[self.fw.paths.index(target)]
+        self.fw.handler = self._handler
+
+    def _handler(self, endpoint_id, request):
+        if endpoint_id == STORE_ID:
+            if self.store.running:
+                # One request at a time: it waits behind the run
+                return HOLD
+            answer = self.store.handle(request)
+            return HOLD if answer is HOLD else [(0, answer)]
+        return self.fw._default_endpoint(endpoint_id, request)
+
+    def release_run_after(self, delay):
+        """End the held run after delay, then answer the requests that waited behind it"""
+        def release():
+            self.store.hold_run = False
+            self.store.running = False
+            held = list(self.fw.held)
+            self.fw.held.clear()
+            for endpoint_id, request in held:
+                self.fw._send_message(endpoint_id, 0, self.store.handle(request))
+
+        def later():
+            time.sleep(delay)
+            self.fw.run_on_thread(release)
+
+        threading.Thread(target=later, daemon=True).start()
+
+    def store_requests(self, kind=None, path=None):
+        """Requests sent to cf:stm32, as (kind, path, request)"""
+        found = []
+        for endpoint_id, request in self.fw.requests:
+            if endpoint_id != STORE_ID:
+                continue
+            request_path = _decode_path(request, 2)[0]
+            if (kind is None or request[0] == kind) and (path is None or request_path == path):
+                found.append(request)
+        return found
+
+    def writes(self):
+        return self.store_requests(MessageKind.CMD, 'storage.write')
+
+
+class StoredScriptTest(StorageTestBase):
+
+    def test_records_literally_in_call_order(self):
+        # Fixture
+        script = stored(self.cam(), 'my_settings')
+
+        # Test
+        script.set('camera.exposure', 100, ValueType.U16)
+        script.cmd('camera.trigger')
+        script.set('camera.exposure', 100, ValueType.U16)
+        script.cmd('camera.mode', 'raw')
+
+        # Assert
+        self.assertEqual([
+            Step(MessageKind.SET, 'camera.exposure', 100, False, ValueType.U16),
+            Step(MessageKind.CMD, 'camera.trigger', NO_ARG, False, None),
+            Step(MessageKind.SET, 'camera.exposure', 100, False, ValueType.U16),
+            Step(MessageKind.CMD, 'camera.mode', 'raw', False, ValueType.STRING),
+        ], script.steps)
+        self.assertEqual('deck:bcCam', script.target)
+        self.assertEqual('my_settings', script.name)
+        # Nothing is written, and nothing reaches the deck
+        self.assertEqual([], self.writes())
+        self.assertEqual([], [r for e, r in self.fw.requests if e == CAM_ID])
+
+    def test_commit_writes_the_golden_argument(self):
+        # Fixture
+        script = self.sut.storage.stored(self.cam())
+        script.set('camera.auto_exposure', False)
+        script.set('camera.exposure', 400, ValueType.U16)
+
+        # Test
+        script.commit()
+
+        # Assert
+        expected = build_cmd(0, 'storage.write',
+                             encode_script_id('deck:bcCam') + STEP_AUTO_EXPOSURE + STEP_EXPOSURE)
+        writes = self.writes()
+        self.assertEqual(1, len(writes))
+        self.assertEqual(expected[0:1] + expected[2:], writes[0][0:1] + writes[0][2:])
+        self.assertEqual(STEP_AUTO_EXPOSURE + STEP_EXPOSURE, self.store.scripts[('deck:bcCam', '')])
+
+    def test_secret_sets_flags_bit_0_and_is_masked_on_read(self):
+        # Fixture
+        script = stored(self.cam(), 'wifi')
+        script.set('wifi.ssid', 'lab')
+        script.set('wifi.password', 'hunter2', secret=True)
+        self.assertEqual(Step(MessageKind.SET, 'wifi.password', 'hunter2', True, ValueType.STRING), script.steps[1])
+
+        # Test
+        script.commit()
+        steps = self.sut.storage.read(self.cam(), 'wifi')
+
+        # Assert
+        stored_steps = self.store.scripts[('deck:bcCam', 'wifi')]
+        self.assertEqual(0x00, stored_steps[2])
+        self.assertEqual(0x01, stored_steps[1 + stored_steps[0] + 2])
+        self.assertEqual([
+            Step(MessageKind.SET, 'wifi.ssid', 'lab', False, ValueType.STRING),
+            Step(MessageKind.SET, 'wifi.password', None, True, None),
+        ], steps)
+
+    def test_secret_values_are_never_shown(self):
+        # Fixture
+        script = stored(self.cam(), 'wifi')
+        script.set('wifi.psk', 'hunter2', secret=True)
+        script.cmd('wifi.join', 'hunter2', secret=True)
+        script.cmd('wifi.connect', secret=True)
+
+        # Test
+        texts = [str(step) for step in script.steps] + [repr(step) for step in script.steps] + [repr(script.steps)]
+
+        # Assert
+        self.assertTrue(all('hunter2' not in text for text in texts), texts)
+        self.assertEqual('SET wifi.psk = <secret> [secret]', str(script.steps[0]))
+        self.assertEqual('CMD wifi.join <secret> [secret]', str(script.steps[1]))
+        self.assertEqual('CMD wifi.connect [secret]', str(script.steps[2]))
+        self.assertIn('value=<secret>', repr(script.steps[0]))
+        self.assertIn('value=NO_ARG', repr(script.steps[2]))
+        # The value is there for the caller
+        self.assertEqual('hunter2', script.steps[0].value)
+
+    def test_secret_value_errors_do_not_show_the_value(self):
+        script = stored(self.cam())
+        cases = [('x' * 300, None), (300, ValueType.U8), (-129, ValueType.I8), ('a\x00b', None)]
+        for secret, value_type in cases:
+            with self.subTest(value_type=value_type):
+                with self.assertRaises(ValueError) as cm:
+                    script.set('wifi.psk', secret, value_type, secret=True)
+                self.assertNotIn(str(secret), str(cm.exception))
+                self.assertIn('wifi.psk', str(cm.exception))
+                self.assertIsNone(cm.exception.__context__)
+                self.assertIsNone(cm.exception.__cause__)
+        # Without secret, the error shows the value as usual
+        with self.assertRaisesRegex(ValueError, '300'):
+            script.set('a', 300, ValueType.U8)
+        # A TypeError only names types, and keeps its hint
+        with self.assertRaisesRegex(TypeError, 'wire type'):
+            script.set('wifi.psk', 300, secret=True)
+        self.assertEqual([], script.steps)
+
+    def test_secrets_are_dropped_after_a_commit(self):
+        # Fixture
+        script = stored(self.cam(), 'wifi')
+        script.set('wifi.ssid', 'lab')
+        script.set('wifi.psk', 'hunter2', secret=True)
+        script.cmd('wifi.connect', secret=True)
+
+        # Test
+        script.commit()
+
+        # Assert
+        self.assertEqual([
+            Step(MessageKind.SET, 'wifi.ssid', 'lab', False, ValueType.STRING),
+            Step(MessageKind.SET, 'wifi.psk', None, True, None),
+            Step(MessageKind.CMD, 'wifi.connect', NO_ARG, True, None),
+        ], script.steps)
+        self.assertIsNone(script._encoded)
+        with self.assertRaisesRegex(RuntimeError, 'dropped'):
+            script.set('a', 'x')
+        with self.assertRaisesRegex(RuntimeError, 'dropped'):
+            script.commit()
+        self.assertEqual(1, len(self.writes()))
+        # Running the stored script still works
+        self.assertTrue(script.run().ok)
+
+    def test_failed_commit_keeps_the_secrets(self):
+        self.store.write_error = (ApiserviceErrorCode.COMMAND_REJECTED, b'storage full')
+        script = stored(self.cam(), 'wifi')
+        script.set('wifi.psk', 'hunter2', secret=True)
+        with self.assertRaises(EndpointError):
+            script.commit()
+        self.store.write_error = None
+        script.commit()
+        self.assertEqual(2, len(self.writes()))
+
+    def test_script_without_secrets_can_be_committed_again(self):
+        script = stored(self.cam(), 'a')
+        script.set('a', 'x')
+        script.commit()
+        script.set('a', 'y')
+        script.commit()
+        self.assertEqual(2, len(self.store_requests(MessageKind.CMD, 'storage.write')))
+
+    def test_secret_cmd_without_argument_reads_back_no_arg(self):
+        # Fixture
+        script = stored(self.cam(), 'a')
+        script.cmd('wifi.connect', secret=True)
+        script.cmd('wifi.join', 'lab', secret=True)
+        script.commit()
+
+        # Test
+        steps = self.sut.storage.read(self.cam(), 'a')
+
+        # Assert
+        self.assertEqual([
+            Step(MessageKind.CMD, 'wifi.connect', NO_ARG, True, None),
+            Step(MessageKind.CMD, 'wifi.join', None, True, None),
+        ], steps)
+        self.assertEqual('CMD wifi.connect [secret]', str(steps[0]))
+
+    def test_unknown_value_step(self):
+        # 0x22 was ipv4, removed from the protocol: now an unknown type, stored as is
+        value = UnknownValue(0x22, b'\xc0\xa8\x04\x01')
+
+        # Test
+        with stored(self.cam(), 'a') as script:
+            script.set('wifi.ip', value)
+
+        # Assert
+        expected = bytes.fromhex('1002000777696669 2e6970 2204c0a80401'.replace(' ', ''))
+        self.assertEqual(expected, self.store.scripts[('deck:bcCam', 'a')])
+        self.assertEqual(Step(MessageKind.SET, 'wifi.ip', value, False, 0x22),
+                         self.sut.storage.read(self.cam(), 'a')[0])
+
+    def test_store_cannot_be_a_target(self):
+        with self.assertRaisesRegex(ValueError, 'cf:stm32'):
+            stored(self.sut.endpoint('cf:stm32'))
+        self.assertEqual([], self.fw.requests)
+
+    def test_step_paths_must_be_printable_ascii(self):
+        # Fixture
+        script = stored(self.cam())
+
+        # Test
+        script.set('a b', 'x')
+        script.cmd('~')
+        for path in ('a\tb', 'a\x7f', 'a\x1fb'):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, 'printable'):
+                    script.set(path, 'x')
+                with self.assertRaisesRegex(ValueError, 'printable'):
+                    script.cmd(path)
+
+        # Assert
+        self.assertEqual(['a b', '~'], [step.path for step in script.steps])
+
+    def test_int_needs_its_type(self):
+        script = stored(self.cam())
+        with self.assertRaises(TypeError):
+            script.set('camera.exposure', 400)
+        self.assertEqual([], script.steps)
+
+    def test_names(self):
+        cam = self.cam()
+        for name in ('', 'a', 'my_settings', 'camera.exposure', 'x' * 31):
+            with self.subTest(name=name):
+                self.assertEqual(name, stored(cam, name).name)
+        for name in ('My', 'a-b', 'x' * 32, 'é', 'a:b'):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    stored(cam, name)
+
+    def test_target_must_be_an_endpoint(self):
+        for target in ('deck:bcCam', None, 1):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(TypeError, 'ApiserviceEndpoint'):
+                    self.sut.storage.stored(target)
+                with self.assertRaisesRegex(TypeError, 'ApiserviceEndpoint'):
+                    stored(target)
+
+    def test_stored_is_the_same_as_storage_stored(self):
+        script = stored(self.cam(), 'a')
+        self.assertIsInstance(script, StoredScript)
+        self.assertIs(self.sut.storage, script._storage)
+
+    def test_step_too_large_for_the_endpoint(self):
+        # Fixture: the Camera Deck takes 64 B requests
+        self.fw.limits[CAM_ID] = (64, 64)
+        script = stored(self.cam())
+        script.set('a', 'x' * 58)  # 2 + 2 + 2 + 58 = 64
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 1'):
+            script.set('a', 'x' * 59)
+
+        # Assert
+        self.assertEqual(1, len(script.steps))
+        self.assertEqual([], self.writes())
+
+    def test_script_too_large_for_the_store(self):
+        # Fixture: each step is 1 + 2 + 2 + 2 + 3 = 10 bytes
+        self.store.max_script = 25
+        script = stored(self.cam())
+        script.set('a', 'xyz')
+        script.set('a', 'xyz')
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 2 .* 30 bytes, the store takes at most 25'):
+            script.set('a', 'xyz')
+
+        # Assert
+        self.assertEqual(20, script.size)
+        self.assertEqual(2, len(script.steps))
+        script.cmd('b')  # 1 + 2 + 2 = 5: still fits
+        self.assertEqual(25, script.size)
+
+    def test_write_too_large_for_the_store_endpoint(self):
+        # Fixture: storage.write is 18 + 13 (script ID) + 10 per step bytes
+        self.fw.limits[STORE_ID] = (60, 256)
+        script = stored(self.cam())
+        script.set('a', 'xyz')
+        script.set('a', 'xyz')
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 2 .* storage.write request 61 bytes, at most 60'):
+            script.set('a', 'xyz')
+
+        # Assert
+        self.assertEqual(2, len(script.steps))
+        script.commit()
+        self.assertEqual(1, len(self.writes()))
+
+    def test_write_too_large_for_the_bridge(self):
+        self.fw.max_message = 50
+        script = stored(self.cam())
+        script.set('a', 'xyz')
+        with self.assertRaisesRegex(MessageTooLargeError, 'storage.write request 51 bytes, at most 50'):
+            script.set('a', 'xyz')
+
+    def test_long_name_leaves_less_room_in_the_bridge_message(self):
+        # Fixture: a step of 7 + 193 = 200 bytes fits max_script, and the
+        # storage.write request is 18 + script ID + 200 bytes: 231 with the
+        # default script ID (13 bytes), 262 with a 31-byte name (44 bytes)
+        self.store.max_script = 255
+        self.assertEqual(256, self.fw.max_message)
+        long_name = 'x' * 31
+
+        # Test
+        stored(self.cam()).set('a', 'x' * 193)
+        with self.assertRaisesRegex(MessageTooLargeError,
+                                    r'storage.write request 262 bytes, at most 256; the script ID \(target and '
+                                    r'name\) takes 44 of them, so a shorter name'):
+            stored(self.cam(), long_name).set('a', 'x' * 193)
+
+        # Assert: what fits max_message with the long name is recorded
+        script = stored(self.cam(), long_name)
+        script.set('a', 'x' * 187)  # 18 + 44 + 7 + 187 = 256
+        script.commit()
+        self.assertEqual(1, len(self.writes()))
+        self.assertIn(('deck:bcCam', long_name), self.store.scripts)
+
+    def test_limits_are_read_once(self):
+        # Test
+        for name in ('a', 'b'):
+            script = stored(self.cam(), name)
+            script.set('a', 'x')
+            script.set('a', 'y')
+
+        # Assert
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'storage.max_script')))
+        statuses = [u[2][1] for u in self.fw.uplink if u[1] == 1 and u[2][0] == 0x00]
+        self.assertEqual([CAM_ID, STORE_ID, CAM_ID], statuses)
+
+    def test_context_manager_commits_on_clean_exit(self):
+        with stored(self.cam(), 'a') as script:
+            script.set('a', 'x')
+        self.assertEqual(1, len(self.writes()))
+        self.assertIn(('deck:bcCam', 'a'), self.store.scripts)
+
+    def test_context_manager_discards_on_exception(self):
+        with self.assertRaises(RuntimeError):
+            with stored(self.cam(), 'a') as script:
+                script.set('a', 'x')
+                raise RuntimeError('oops')
+        self.assertEqual([], self.writes())
+
+    def test_context_manager_does_not_commit_again_after_an_explicit_commit(self):
+        # Test
+        with stored(self.cam(), 'wifi') as script:
+            script.set('wifi.psk', 'hunter2', secret=True)
+            script.commit()
+
+        # Assert: one write, and no RuntimeError although the secrets were dropped
+        self.assertEqual(1, len(self.writes()))
+        self.assertIn(('deck:bcCam', 'wifi'), self.store.scripts)
+
+    def test_context_manager_commits_steps_recorded_after_an_explicit_commit(self):
+        # Test
+        with stored(self.cam(), 'a') as script:
+            script.set('a', 'x')
+            script.commit()
+            script.set('a', 'y')
+
+        # Assert
+        self.assertEqual(2, len(self.writes()))
+        self.assertEqual(2, len(self.sut.storage.read(self.cam(), 'a')))
+
+    def test_context_manager_commits_again_after_a_failed_explicit_commit(self):
+        # Fixture
+        self.store.write_error = (ApiserviceErrorCode.INVALID_VALUE, b'oops')
+
+        # Test
+        with stored(self.cam(), 'a') as script:
+            script.set('a', 'x')
+            with self.assertRaises(EndpointError):
+                script.commit()
+            self.store.write_error = None
+
+        # Assert
+        self.assertEqual(2, len(self.writes()))
+        self.assertIn(('deck:bcCam', 'a'), self.store.scripts)
+
+    def test_secret_is_keyword_only(self):
+        script = stored(self.cam(), 'a')
+        with self.assertRaises(TypeError):
+            script.set('a', 'x', None, True)
+        with self.assertRaises(TypeError):
+            script.cmd('a', 'x', None, True)
+        # A positional timeout, copied from an ApiserviceEndpoint call, does not fit either
+        with self.assertRaises(TypeError):
+            script.set('a', 400, ValueType.U16, 1.0)
+        self.assertEqual([], script.steps)
+
+    def test_commit_without_steps_deletes(self):
+        # Fixture
+        self.store.scripts[('deck:bcCam', 'a')] = STEP_EXPOSURE
+
+        # Test
+        with stored(self.cam(), 'a'):
+            pass
+
+        # Assert
+        self.assertEqual({}, self.store.scripts)
+        self.assertEqual(encode_script_id('deck:bcCam', 'a'), decode_value(self.writes()[0][16:]).value)
+
+    def test_commit_and_run(self):
+        # Fixture
+        script = stored(self.cam(), 'a')
+        script.set('camera.auto_exposure', False)
+        script.set('camera.exposure', 400, ValueType.U16)
+
+        # Test
+        results = script.commit_and_run()
+
+        # Assert
+        self.assertEqual(RunResults([ScriptResults('deck:bcCam', 'a', [StepResult(0, 1, 0, 0),
+                                                                       StepResult(1, 1, 0, 0)])]), results)
+        self.assertTrue(results.ok)
+
+    def test_store_error_surfaces_on_commit(self):
+        # Fixture
+        self.store.write_error = (ApiserviceErrorCode.COMMAND_REJECTED, b'storage full')
+        script = stored(self.cam(), 'a')
+        script.set('a', 'x')
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            script.commit()
+
+        # Assert
+        self.assertIsInstance(cm.exception, StoreFullError)
+        self.assertEqual(ApiserviceErrorCode.COMMAND_REJECTED, cm.exception.code)
+        self.assertEqual('storage full', cm.exception.detail)
+        self.assertEqual('COMMAND_REJECTED: storage full', str(cm.exception))
+        self.assertIsNone(cm.exception.__cause__)
+
+
+class StorageTest(StorageTestBase):
+
+    def _add(self, target, name, steps=STEP_EXPOSURE):
+        self.store.scripts[(target, name)] = steps
+
+    def test_scripts_pages_through_the_list(self):
+        # Fixture
+        self._add('deck:bcCam', 'b')
+        self._add('deck:bcCam', '')
+        self._add('deck:bcAI', '', STEP_AUTO_EXPOSURE)
+        self._add('deck:bcCam', 'a')
+        self._add('deck:zz', '')
+
+        # Test
+        scripts = self.sut.storage.scripts()
+
+        # Assert
+        self.assertEqual([
+            ScriptInfo('deck:bcAI', '', zlib.crc32(STEP_AUTO_EXPOSURE), len(STEP_AUTO_EXPOSURE)),
+            ScriptInfo('deck:bcCam', '', zlib.crc32(STEP_EXPOSURE), len(STEP_EXPOSURE)),
+            ScriptInfo('deck:bcCam', 'a', zlib.crc32(STEP_EXPOSURE), len(STEP_EXPOSURE)),
+            ScriptInfo('deck:bcCam', 'b', zlib.crc32(STEP_EXPOSURE), len(STEP_EXPOSURE)),
+            ScriptInfo('deck:zz', '', zlib.crc32(STEP_EXPOSURE), len(STEP_EXPOSURE)),
+        ], scripts)
+        firsts = [r[-1] for r in self.store_requests(MessageKind.CMD, 'storage.list')]
+        self.assertEqual([0, 2, 4], firsts)
+        self.assertEqual('deck:bcCam/a: 23 B, crc 0x{:08x}'.format(zlib.crc32(STEP_EXPOSURE)), str(scripts[2]))
+        self.assertIn('(default)', str(scripts[0]))
+
+    def test_scripts_when_empty(self):
+        self.assertEqual([], self.sut.storage.scripts())
+        self.assertEqual([], self.store_requests(MessageKind.CMD, 'storage.list'))
+
+    def test_a_listed_script_outside_the_name_rules_stays_usable(self):
+        # Fixture: a name a newer firmware could store, but this cflib would not create
+        long_name = 'Settings.For-' + 'x' * 27
+        self._add('deck:bcCam', long_name)
+
+        # Test
+        info = self.sut.storage.scripts()[0]
+        steps = self.sut.storage.read(info.target, info.name)
+        self.sut.storage.delete(info.target, info.name)
+
+        # Assert
+        self.assertEqual(long_name, info.name)
+        self.assertEqual(1, len(steps))
+        self.assertEqual([], self.sut.storage.scripts())
+        with self.assertRaises(ValueError):
+            self.sut.storage.read('deck:bcCam', 'x' * 256)
+
+    def test_read(self):
+        # Fixture
+        self._add('deck:bcCam', '', STEP_AUTO_EXPOSURE + STEP_EXPOSURE)
+
+        # Test
+        steps = self.sut.storage.read('deck:bcCam')
+
+        # Assert
+        self.assertEqual([
+            Step(MessageKind.SET, 'camera.auto_exposure', False, False, ValueType.BOOL),
+            Step(MessageKind.SET, 'camera.exposure', 400, False, ValueType.U16),
+        ], steps)
+        self.assertEqual(steps, self.sut.storage.read(self.cam(), ''))
+        self.assertEqual([], self.sut.storage.read('deck:bcCam', 'unknown'))
+
+    def test_read_checks_the_crc(self):
+        # Fixture
+        self._add('deck:bcCam', '')
+        self.store.crc_offset = 1
+
+        # Test
+        with self.assertRaisesRegex(UnexpectedResponseError, 'CRC'):
+            self.sut.storage.read('deck:bcCam')
+
+    def test_read_of_an_unknown_script_has_crc_0(self):
+        self.store.crc_offset = 0
+        self.assertEqual(0, zlib.crc32(b''))
+        self.assertEqual([], self.sut.storage.read('deck:bcCam', 'nope'))
+
+    def test_list_gives_masked_size_and_crc(self):
+        # Fixture: a secret 7-byte string is stored, a 0-byte null TLV is listed
+        with stored(self.cam(), 'wifi') as script:
+            script.set('wifi.password', 'hunter2', secret=True)
+        masked = b'\x12\x02\x01\x0dwifi.password\x00\x00'
+
+        # Test
+        scripts = self.sut.storage.scripts()
+
+        # Assert
+        self.assertEqual([ScriptInfo('deck:bcCam', 'wifi', zlib.crc32(masked), len(masked))], scripts)
+        self.assertEqual(len(masked) + len('hunter2'), len(self.store.scripts[('deck:bcCam', 'wifi')]))
+        # read() checks the same CRC
+        self.assertEqual([Step(MessageKind.SET, 'wifi.password', None, True, None)],
+                         self.sut.storage.read('deck:bcCam', 'wifi'))
+
+    def test_delete_is_an_empty_write(self):
+        # Fixture
+        self._add('deck:bcCam', 'a')
+
+        # Test
+        self.sut.storage.delete('deck:bcCam', 'a')
+        self.sut.storage.delete(self.cam(), 'never_there')
+
+        # Assert
+        self.assertEqual({}, self.store.scripts)
+        writes = self.writes()
+        self.assertEqual(encode_script_id('deck:bcCam', 'a'), decode_value(writes[0][16:]).value)
+        self.assertEqual(encode_script_id('deck:bcCam', 'never_there'), decode_value(writes[1][16:]).value)
+
+    def test_results_with_a_failed_and_a_skipped_step(self):
+        # Fixture
+        self._add('deck:bcCam', '', STEP_AUTO_EXPOSURE + STEP_EXPOSURE + STEP_EXPOSURE)
+        self.store.outcomes[('deck:bcCam', '')] = [
+            (0, CAM_ID, 0, 0),
+            (1, CAM_ID, 0, ApiserviceErrorCode.INVALID_VALUE),
+            (2, CAM_ID, FirmwareErrno.ECANCELED, 0),
+        ]
+        self.sut.storage.run('deck:bcCam')
+
+        # Test
+        results = self.sut.storage.results('deck:bcCam')
+
+        # Assert
+        self.assertFalse(results.ok)
+        script = results.scripts[0]
+        self.assertEqual(['OK', 'INVALID_VALUE', 'skipped'], [s.outcome for s in script.steps])
+        self.assertEqual([True, False, False], [s.ok for s in script.steps])
+        self.assertEqual([False, False, True], [s.skipped for s in script.steps])
+        self.assertEqual([(script, script.steps[1])], results.failed())
+        self.assertEqual('deck:bcCam (default):\n'
+                         '  step 0: OK\n'
+                         '  step 1: failed (INVALID_VALUE)\n'
+                         '  step 2: skipped', str(results))
+
+    def test_errno_outcomes(self):
+        self.assertEqual('ENOTCONN', StepResult(0, 1, FirmwareErrno.ENOTCONN, 0).outcome)
+        self.assertEqual('ENOENT', StepResult(0, 0xff, FirmwareErrno.ENOENT, 0).outcome)
+        self.assertEqual('errno 200', StepResult(0, 1, 200, 0).outcome)
+        self.assertEqual('API error 0x42', StepResult(0, 1, 0, 0x42).outcome)
+        self.assertEqual('step 3: failed (ETIMEDOUT)', str(StepResult(3, 1, FirmwareErrno.ETIMEDOUT, 0)))
+        # Still busy when the store gave up retrying
+        busy = StepResult(0, 1, 0, ApiserviceErrorCode.BUSY)
+        self.assertEqual('BUSY', busy.outcome)
+        self.assertFalse(busy.ok)
+        self.assertFalse(busy.skipped)
+        self.assertEqual('step 0: failed (BUSY)', str(busy))
+        # Only the firmware's ECANCELED (newlib 140) means skipped
+        self.assertEqual(140, FirmwareErrno.ECANCELED)
+        self.assertFalse(StepResult(0, 1, 125, 0).skipped)
+
+    def test_results_of_a_script_that_never_ran(self):
+        # Test
+        results = self.sut.storage.results('deck:bcCam', 'a')
+
+        # Assert: no records is not a success
+        self.assertEqual(RunResults([ScriptResults('deck:bcCam', 'a', [])]), results)
+        self.assertFalse(results.ran)
+        self.assertFalse(results.scripts[0].ran)
+        self.assertFalse(results.ok)
+        self.assertFalse(results.scripts[0].ok)
+        self.assertIn('no results', str(results))
+
+    def test_results_after_a_run(self):
+        self._add('deck:bcCam', '')
+        self.sut.storage.run('deck:bcCam')
+        results = self.sut.storage.results('deck:bcCam')
+        self.assertTrue(results.ran)
+        self.assertTrue(results.ok)
+
+    def test_run_unknown_script_raises(self):
+        with self.assertRaisesRegex(ScriptNotFoundError, 'deck:bcCam/nope'):
+            self.sut.storage.run(self.cam(), 'nope')
+        with self.assertRaisesRegex(ScriptNotFoundError, r'deck:bcCam \(default\)'):
+            self.sut.storage.run('deck:bcCam')
+
+    def test_run_of_an_uncommitted_script_raises(self):
+        script = stored(self.cam(), 'a')
+        script.set('a', 'x')
+        with self.assertRaises(ScriptNotFoundError):
+            script.run()
+
+    def test_run_all_of_an_empty_store_is_not_ok(self):
+        results = self.sut.storage.run_all()
+        self.assertEqual(RunResults([]), results)
+        self.assertFalse(results.ran)
+        self.assertFalse(results.ok)
+
+    def test_run_all_reads_the_groups_the_answer_left_out(self):
+        # Fixture: the answer only has room for the first group; the last script fails
+        self._add('deck:bcCam', '')
+        self._add('deck:bcCam', 'a')
+        self._add('deck:bcCam', 'b')
+        self.store.outcomes[('deck:bcCam', 'b')] = [(0, CAM_ID, FirmwareErrno.ENOTCONN, 0)]
+        self.store.response_limit = 20
+
+        # Test
+        results = self.sut.storage.run_all()
+
+        # Assert
+        self.assertEqual([('deck:bcCam', ''), ('deck:bcCam', 'a'), ('deck:bcCam', 'b')],
+                         [(s.target, s.name) for s in results.scripts])
+        self.assertEqual([[0], [0], [FirmwareErrno.ENOTCONN]],
+                         [[step.status for step in s.steps] for s in results.scripts])
+        self.assertFalse(results.ok)
+        # Only the missing groups are read
+        self.assertEqual([encode_script_id('deck:bcCam', 'a'), encode_script_id('deck:bcCam', 'b')],
+                         [decode_value(r[18:]).value for r in self.store_requests(MessageKind.CMD, 'storage.results')])
+
+    def test_run_all_with_a_full_answer_reads_nothing_more(self):
+        self._add('deck:bcCam', '')
+        self._add('deck:bcCam', 'a')
+        self.sut.storage.run_all()
+        self.assertEqual([], self.store_requests(MessageKind.CMD, 'storage.list'))
+        self.assertEqual([], self.store_requests(MessageKind.CMD, 'storage.results'))
+
+    def test_run_all_with_empty_answers(self):
+        # Fixture: the run and the results answer nothing, as if the scripts went away meanwhile
+        self._add('deck:bcCam', '')
+        self._add('deck:bcCam', 'a')
+        self.store._storage_run = lambda request, arg: value(request, encode_value(b''))
+        self.store._storage_results = lambda request, arg: value(request, encode_value(b''))
+
+        # Test
+        results = self.sut.storage.run_all()
+
+        # Assert: every listed script, without results
+        self.assertEqual([ScriptResults('deck:bcCam', '', []), ScriptResults('deck:bcCam', 'a', [])],
+                         results.scripts)
+        self.assertFalse(results.ran)
+        self.assertFalse(results.ok)
+
+    def test_run_all(self):
+        # Fixture
+        self._add('deck:bcCam', 'b')
+        self._add('deck:bcCam', '', STEP_EXPOSURE + STEP_EXPOSURE)
+
+        # Test
+        results = self.sut.storage.run_all()
+
+        # Assert
+        self.assertEqual([('deck:bcCam', '', 2), ('deck:bcCam', 'b', 1)],
+                         [(s.target, s.name, len(s.steps)) for s in results.scripts])
+        self.assertTrue(results.ok)
+        # No argument
+        request = self.store_requests(MessageKind.CMD, 'storage.run')[0]
+        self.assertEqual(3 + len('storage.run'), len(request))
+
+    def _answer_run_after(self, delay):
+        self.store.hold_run = True
+        self.release_run_after(delay)
+
+    def test_run_waits_longer_than_the_default_timeout(self):
+        # Fixture: the run ends after 0.2 s, longer than the default timeout
+        self.assertEqual(15.0, DEFAULT_RUN_TIMEOUT)
+        self.sut.default_timeout = 0.05
+        self._add('deck:bcCam', '')
+        self._answer_run_after(0.2)
+
+        # Test
+        results = self.sut.storage.run('deck:bcCam')
+
+        # Assert
+        self.assertTrue(results.ok)
+
+    def test_run_all_timeout_scales_with_the_scripts(self):
+        # Fixture: 0.15 s per script, 3 scripts, a run of 0.3 s
+        for name in ('', 'a', 'b'):
+            self._add('deck:bcCam', name)
+        self._answer_run_after(0.3)
+
+        # Test
+        with mock.patch('cflib.crazyflie.apiservice_storage.DEFAULT_RUN_TIMEOUT', 0.15):
+            results = self.sut.storage.run_all()
+
+        # Assert
+        self.assertTrue(results.ok)
+
+    def test_run_all_timeout_for_one_script(self):
+        self._add('deck:bcCam', '')
+        self._answer_run_after(0.5)
+        with mock.patch('cflib.crazyflie.apiservice_storage.DEFAULT_RUN_TIMEOUT', 0.1):
+            with self.assertRaises(ApiserviceTimeoutError):
+                self.sut.storage.run_all()
+
+    def test_run_all_explicit_timeout(self):
+        self.store.hold_run = True
+        with self.assertRaises(ApiserviceTimeoutError):
+            self.sut.storage.run_all(timeout=0.05)
+
+    def test_run_explicit_timeout(self):
+        # Fixture
+        self._add('deck:bcCam', '')
+        self.store.hold_run = True
+
+        # Test
+        start = time.monotonic()
+        with self.assertRaises(ApiserviceTimeoutError):
+            self.sut.storage.run('deck:bcCam', timeout=0.1)
+
+        # Assert
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_requests_wait_behind_a_run(self):
+        # Fixture: recorded first, so the limits are known
+        self.assertEqual(15.0, DEFAULT_STORE_TIMEOUT)
+        self._add('deck:bcCam', '')
+        script = stored(self.cam(), 'a')
+        script.set('a', 'x')
+        self.sut.default_timeout = 0.05
+        self.store.hold_run = True
+        run_results = []
+        runner = threading.Thread(target=lambda: run_results.append(self.sut.storage.run_all()), daemon=True)
+        runner.start()
+        self.assertTrue(wait_until(lambda: self.store.running))
+        self.release_run_after(0.3)
+
+        # Test: the commit waits behind the run, longer than default_timeout
+        start = time.monotonic()
+        script.commit()
+
+        # Assert
+        self.assertGreater(time.monotonic() - start, 0.2)
+        self.assertIn(('deck:bcCam', 'a'), self.store.scripts)
+        runner.join(1)
+        self.assertTrue(run_results[0].ok)
+
+    def test_run_answering_another_script(self):
+        self._add('deck:bcCam', '')
+        self.store._storage_run = lambda request, arg: value(request, encode_value(
+            self.store._group(('deck:bcCam', 'other'), [(0, CAM_ID, 0, 0)])))
+        with self.assertRaisesRegex(UnexpectedResponseError, 'deck:bcCam/other'):
+            self.sut.storage.run('deck:bcCam')
+
+    def test_run_answering_two_groups(self):
+        self._add('deck:bcCam', '')
+        group = self.store._group(('deck:bcCam', ''), [(0, CAM_ID, 0, 0)])
+        self.store._storage_run = lambda request, arg: value(request, encode_value(group + group))
+        with self.assertRaises(UnexpectedResponseError):
+            self.sut.storage.run('deck:bcCam')
+
+    def test_free_and_max_script(self):
+        self._add('deck:bcCam', '')
+        self.assertEqual(1024 - len(STEP_EXPOSURE), self.sut.storage.free())
+        self.assertEqual(180, self.sut.storage.max_script())
+
+    def test_target_paths(self):
+        for target in ('cf:stm32', 'deck\tbcCam', 'x' * 28, 'déck', '', 'a\x7f'):
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    self.sut.storage.read(target)
+        self.assertEqual([], self.store_requests(MessageKind.CMD, 'storage.read'))
+        # Printable ASCII, space included, as the firmware takes it
+        self.assertEqual([], self.sut.storage.read('deck bcCam'))
+
+    def test_target_types(self):
+        for target in (None, 3, b'deck:bcCam'):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(TypeError, 'contract targets'):
+                    self.sut.storage.read(target)
+        # Names of existing scripts are not held to the rules for new ones, but
+        # they must still be encodable.
+        with self.assertRaises(ValueError):
+            self.sut.storage.read('deck:bcCam', 'café')
+
+    def test_store_error_surfaces(self):
+        # Fixture
+        self.store._storage_read = lambda request, arg: error(request, ApiserviceErrorCode.INVALID_VALUE,
+                                                              b'bad script id')
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            self.sut.storage.read('deck:bcCam')
+
+        # Assert
+        self.assertEqual(ApiserviceErrorCode.INVALID_VALUE, cm.exception.code)
+        self.assertEqual('bad script id', cm.exception.detail)
+
+
+class TargetOnlineTest(StorageTestBase):
+    """storage.write with steps needs the target endpoint registered and ready; deletes do not"""
+
+    def setUp(self):
+        super().setUp()
+        self.store.scripts[('deck:bcCam', 'a')] = STEP_EXPOSURE
+        self.cam_endpoint = self.cam()
+
+    def _assert_offline(self, cm, target='deck:bcCam'):
+        self.assertIsInstance(cm.exception, EndpointError)
+        self.assertEqual(ApiserviceErrorCode.COMMAND_REJECTED, cm.exception.code)
+        self.assertEqual('target not online', cm.exception.detail)
+        self.assertEqual(target, cm.exception.target)
+        self.assertIn('{} is not online'.format(target), str(cm.exception))
+
+    def test_commit_to_a_target_that_is_not_ready(self):
+        # Fixture: recorded while the deck was up, committed after it went down
+        script = stored(self.cam_endpoint, 'a')
+        script.set('camera.exposure', 100, ValueType.U16)
+        self.fw.ready[CAM_ID] = False
+
+        # Test
+        with self.assertRaises(TargetOfflineError) as cm:
+            script.commit()
+
+        # Assert
+        self._assert_offline(cm)
+        self.assertEqual(STEP_EXPOSURE, self.store.scripts[('deck:bcCam', 'a')])
+
+    def test_context_manager_commit_raises(self):
+        self.fw.ready[CAM_ID] = False
+        with self.assertRaises(TargetOfflineError):
+            with stored(self.cam_endpoint, 'b') as script:
+                script.set('camera.exposure', 100, ValueType.U16)
+        self.assertNotIn(('deck:bcCam', 'b'), self.store.scripts)
+
+    def test_commit_to_a_target_that_is_not_registered(self):
+        # Fixture: a store that knows no target, as when the deck is not attached
+        script = stored(self.cam_endpoint, 'b')
+        script.set('camera.exposure', 100, ValueType.U16)
+        self.store.is_online = lambda target: False
+
+        # Test
+        with self.assertRaises(TargetOfflineError) as cm:
+            script.commit()
+
+        # Assert
+        self._assert_offline(cm)
+        self.assertNotIn(('deck:bcCam', 'b'), self.store.scripts)
+
+    def test_delete_of_a_target_that_is_not_ready(self):
+        # Fixture
+        self.fw.ready[CAM_ID] = False
+
+        # Test
+        self.sut.storage.delete(self.cam_endpoint, 'a')
+
+        # Assert
+        self.assertNotIn(('deck:bcCam', 'a'), self.store.scripts)
+
+    def test_delete_of_a_target_that_is_not_registered(self):
+        # Fixture: a script left by a deck that is not attached now
+        self.store.scripts[('deck:bcAI', '')] = STEP_EXPOSURE
+
+        # Test
+        self.sut.storage.delete('deck:bcAI')
+
+        # Assert
+        self.assertNotIn(('deck:bcAI', ''), self.store.scripts)
+
+    def test_empty_commit_deletes_while_the_target_is_not_ready(self):
+        # Fixture
+        self.fw.ready[CAM_ID] = False
+
+        # Test
+        with stored(self.cam_endpoint, 'a'):
+            pass
+
+        # Assert
+        self.assertNotIn(('deck:bcCam', 'a'), self.store.scripts)
+
+    def test_reads_and_runs_still_work(self):
+        # Fixture
+        self.fw.ready[CAM_ID] = False
+
+        # Test and assert
+        self.assertEqual(['a'], [info.name for info in self.sut.storage.scripts()])
+        self.assertEqual(1, len(self.sut.storage.read('deck:bcCam', 'a')))
+        self.assertEqual(180, self.sut.storage.max_script())
+        self.assertEqual(1024 - len(STEP_EXPOSURE), self.sut.storage.free())
+        self.assertTrue(self.sut.storage.run('deck:bcCam', 'a').ran)
+        self.assertTrue(self.sut.storage.results('deck:bcCam', 'a').ran)
+        self.assertEqual(1, len(self.sut.storage.run_all().scripts))
+
+    def test_other_rejections_stay_endpoint_errors(self):
+        self.store.write_error = (ApiserviceErrorCode.COMMAND_REJECTED, b'something else')
+        script = stored(self.cam_endpoint, 'b')
+        script.set('a', 'x')
+        with self.assertRaises(EndpointError) as cm:
+            script.commit()
+        self.assertNotIsInstance(cm.exception, TargetOfflineError)
+        self.assertNotIsInstance(cm.exception, StoreFullError)
+
+    def test_storage_full_is_not_a_target_offline_error(self):
+        self.store.write_error = (ApiserviceErrorCode.COMMAND_REJECTED, b'storage full')
+        script = stored(self.cam_endpoint, 'b')
+        script.set('a', 'x')
+        with self.assertRaises(StoreFullError) as cm:
+            script.commit()
+        self.assertNotIsInstance(cm.exception, TargetOfflineError)
+
+    def test_commit_once_the_target_is_back(self):
+        self.fw.ready[CAM_ID] = False
+        script = stored(self.cam_endpoint, 'b')
+        script.set('a', 'x')
+        with self.assertRaises(TargetOfflineError):
+            script.commit()
+        self.fw.ready[CAM_ID] = True
+        script.commit()
+        self.assertIn(('deck:bcCam', 'b'), self.store.scripts)
+
+
+class StoreVersionTest(StorageTestBase):
+
+    @staticmethod
+    def _modules(*modules):
+        data = bytes((len(modules),))
+        for namespace, contract_id, major, minor in modules:
+            data += bytes((len(namespace),)) + namespace.encode() + bytes((len(contract_id),)) + contract_id.encode()
+            data += bytes((major, minor))
+        return data
+
+    def test_read_once_per_connection(self):
+        # Test
+        self.sut.storage.scripts()
+        self.sut.storage.free()
+        stored(self.cam()).set('a', 'x')
+
+        # Assert
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'meta.schema_modules')))
+        self.assertEqual((0, 1), self.sut.storage.version)
+
+    def test_newer_minor_is_accepted(self):
+        self.store.schema_modules = self._modules(
+            ('meta', 'bitcraze.meta', 3, 0), ('storage', 'bitcraze.storage', 0, 7))
+        self.assertEqual([], self.sut.storage.scripts())
+        self.assertEqual((0, 7), self.sut.storage.version)
+
+    def test_other_major_is_refused(self):
+        # Fixture
+        self.store.schema_modules = self._modules(('storage', 'bitcraze.storage', 1, 0))
+
+        # Test
+        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*major version 0') as cm:
+            self.sut.storage.scripts()
+
+        # Assert: refused before any storage request
+        self.assertIsInstance(cm.exception, ApiserviceError)
+        self.assertEqual(['meta.schema_modules'], [_decode_path(r, 2)[0] for r in self.store_requests()])
+        with self.assertRaises(StoreVersionError):
+            stored(self.cam()).set('a', 'x')
+        self.assertEqual([], self.writes())
+
+    def test_missing_contract_is_refused(self):
+        self.store.schema_modules = self._modules(('meta', 'bitcraze.meta', 0, 1))
+        with self.assertRaisesRegex(StoreVersionError, 'does not serve bitcraze.storage'):
+            self.sut.storage.free()
+
+    def test_other_namespace_is_refused(self):
+        self.store.schema_modules = self._modules(('store', 'bitcraze.storage', 0, 1))
+        with self.assertRaisesRegex(StoreVersionError, "under 'store'.*'storage'"):
+            self.sut.storage.free()
+        self.assertEqual(['meta.schema_modules'], [_decode_path(r, 2)[0] for r in self.store_requests()])
+        self.assertIsNone(self.sut.storage.version)
+
+
+class ReconnectTest(StorageTestBase):
+    """The version and the limits are read again on the next connection"""
+
+    def _use_the_store(self):
+        self.sut.storage.scripts()
+        stored(self.cam()).set('a', 'x')
+
+    def test_reset_on_disconnect(self):
+        for name, args in (('connection_lost', ('radio://0/80/2M', 'lost')), ('disconnected', ('radio://0/80/2M',))):
+            with self.subTest(callback=name):
+                caller = getattr(self.cf, name)
+                # Fixture
+                self.fw.requests.clear()
+                self._use_the_store()
+                self.assertEqual((0, 1), self.sut.storage.version)
+
+                # Test
+                caller.call(*args)
+
+                # Assert
+                self.assertIsNone(self.sut.storage.version)
+                self.store.schema_modules = self._modules_minor(2)
+                self.store.max_script = 20
+                self._use_the_store()
+                self.assertEqual((0, 2), self.sut.storage.version)
+                self.assertEqual(20, self.sut.storage.max_script())
+                self.assertEqual(2, len(self.store_requests(MessageKind.GET, 'meta.schema_modules')))
+                self.assertEqual(2, len(self.store_requests(MessageKind.GET, 'storage.max_script')))
+                self.store.schema_modules = self._modules_minor(1)
+                self.store.max_script = 180
+                caller.call(*args)
+
+    @staticmethod
+    def _modules_minor(minor):
+        return b'\x01\x07storage\x10bitcraze.storage\x00' + bytes((minor,))
+
+
+class ContractTargetTest(StorageTestBase):
+    """Scripts with contract targets, which this library cannot write yet, are listed and reported"""
+
+    WIFI = ContractTarget('bitcraze.wifi', 1, 0)
+
+    def setUp(self):
+        super().setUp()
+        self.store.scripts[('deck:bcCam', '')] = STEP_EXPOSURE
+        self.store.scripts[(self.WIFI, '')] = STEP_EXPOSURE
+
+    def test_scripts_lists_them(self):
+        # Test
+        scripts = self.sut.storage.scripts()
+
+        # Assert
+        self.assertEqual([('deck:bcCam', ''), (self.WIFI, '')], [(info.target, info.name) for info in scripts])
+        self.assertEqual(b'\x01\x0dbitcraze.wifi\x01\x00\x00', scripts[1].script_id)
+        self.assertEqual('contract bitcraze.wifi@1.0 (default): 23 B, crc 0x{:08x}'.format(zlib.crc32(STEP_EXPOSURE)),
+                         str(scripts[1]))
+
+    def test_run_all_completes_their_results(self):
+        # Fixture: only the first group fits the answer
+        self.store.response_limit = 20
+
+        # Test
+        results = self.sut.storage.run_all()
+
+        # Assert
+        self.assertEqual(['deck:bcCam', self.WIFI], [script.target for script in results.scripts])
+        self.assertTrue(results.ok)
+        request = self.store_requests(MessageKind.CMD, 'storage.results')[0]
+        self.assertEqual(script_id_of(self.WIFI, ''), decode_value(request[18:]).value)
+
+    def test_results_of_a_contract_target(self):
+        # Fixture
+        self.assertFalse(self.sut.storage.results(self.WIFI).ran)
+        self.sut.storage.run_all()
+
+        # Test
+        results = self.sut.storage.results(self.WIFI)
+
+        # Assert
+        self.assertEqual([self.WIFI], [script.target for script in results.scripts])
+        self.assertTrue(results.ok)
+        with self.assertRaises(ValueError):
+            self.sut.storage.results(self.WIFI, 'Bad')
+
+    def test_they_cannot_be_targets_of_calls(self):
+        with self.assertRaisesRegex(TypeError, 'contract targets'):
+            self.sut.storage.read(self.WIFI)
+
+
+class NoStoreTest(StorageTestBase):
+
+    PATHS = ['deck:bcCam']
+
+    def test_no_store_endpoint(self):
+        with self.assertRaisesRegex(UnknownEndpointError, 'cf:stm32'):
+            self.sut.storage.scripts()
+
+
+if __name__ == '__main__':
+    unittest.main()

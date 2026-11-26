@@ -87,6 +87,11 @@ DEFAULT_TIMEOUT = 3.0
 # Interval between retries while the bridge answers EAGAIN, ENOBUFS or EBUSY
 RETRY_INTERVAL = 0.01
 
+# ENOBUFS says the endpoint's request slots are all taken, possibly for long
+# (a storage request queued behind a replay can wait for seconds), so its
+# retries back off: the interval doubles from RETRY_INTERVAL up to this one
+ENOBUFS_MAX_RETRY_INTERVAL = 0.2
+
 # First CRTP protocol version with the API Service bridge
 MIN_PROTOCOL_VERSION = 14
 
@@ -127,6 +132,7 @@ class FirmwareErrno(IntEnum):
     ETIMEDOUT = 116
     EMSGSIZE = 122
     ENOTCONN = 128
+    ECANCELED = 140
 
 
 # Statuses that say the request was never applied by the endpoint
@@ -370,7 +376,10 @@ class ApiserviceEndpoint:
 
 
 class Apiservice:
-    """Access to the API Service endpoints of a Crazyflie (cf.apiservice)"""
+    """Access to the API Service endpoints of a Crazyflie (cf.apiservice).
+
+    storage is the API storage of the Crazyflie, see apiservice_storage.Storage.
+    """
 
     def __init__(self, crazyflie):
         self._cf = crazyflie
@@ -386,6 +395,10 @@ class Apiservice:
         # Notification callers by endpoint path, kept across connections
         self._notified = {}
         self._notify_lost = {}
+
+        # Imported here: apiservice_storage builds on this module
+        from .apiservice_storage import Storage
+        self.storage = Storage(self)
 
         self._cf.add_port_callback(CRTPPort.APISERVICE, self._incoming)
         self._cf.disconnected.add_callback(self._disconnected)
@@ -633,6 +646,7 @@ class Apiservice:
         if not session.in_flight.acquire(timeout=max(0.0, _remaining(deadline))):
             raise ApiserviceBusyError('{} requests already in flight'.format(session.info.max_in_flight))
         try:
+            enobufs_interval = RETRY_INTERVAL
             while True:
                 key, pending = self._send_request(session, endpoint, message)
                 answered = pending.event.wait(max(0.0, _remaining(deadline)))
@@ -647,10 +661,16 @@ class Apiservice:
                 if pending.disconnected:
                     raise ApiserviceDisconnectedError('Disconnected while waiting for {}'.format(endpoint.path))
                 if pending.status in _BUSY:
-                    if _remaining(deadline) <= RETRY_INTERVAL:
+                    remaining = _remaining(deadline)
+                    if remaining <= RETRY_INTERVAL:
                         raise ApiserviceBusyError('{} still busy ({}) at the timeout'.format(
                             endpoint.path, _errno_name(pending.status)))
-                    if session.closed_event.wait(RETRY_INTERVAL):
+                    interval = RETRY_INTERVAL
+                    if pending.status == FirmwareErrno.ENOBUFS:
+                        # The last retry still goes out before the deadline
+                        interval = min(enobufs_interval, remaining - RETRY_INTERVAL)
+                        enobufs_interval = min(2 * enobufs_interval, ENOBUFS_MAX_RETRY_INTERVAL)
+                    if session.closed_event.wait(interval):
                         raise ApiserviceDisconnectedError('Disconnected while waiting for {}'.format(endpoint.path))
                     continue
                 if pending.status != 0:

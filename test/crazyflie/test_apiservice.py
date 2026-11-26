@@ -664,6 +664,74 @@ class TimeoutAndBusyTest(ApiserviceTestBase):
         self.assertEqual(7, actual)
         self.assertEqual(3, len(self.fw.requests))
 
+    def _record_retry_waits(self):
+        """Make the retry waits instant, and return the list of their intervals"""
+        session = self.sut._session
+        closed_event = session.closed_event
+        waits = []
+
+        class RecordingEvent:
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return closed_event.is_set()
+
+            def __getattr__(self, name):
+                return getattr(closed_event, name)
+        session.closed_event = RecordingEvent()
+        return waits
+
+    def test_enobufs_retries_back_off_and_succeed(self):
+        # Fixture
+        cam = self.cam()
+        waits = self._record_retry_waits()
+        answers = [FirmwareErrno.ENOBUFS] * 8
+
+        def handler(endpoint_id, request):
+            if answers:
+                return [(answers.pop(), request[:2])]
+            return [(0, value(request, encode_value(7, ValueType.U8)))]
+        self.fw.handler = handler
+
+        # Test
+        actual = cam.get('a', timeout=10)
+
+        # Assert
+        self.assertEqual(7, actual)
+        self.assertEqual(9, len(self.fw.requests))
+        self.assertEqual([0.01, 0.02, 0.04, 0.08, 0.16, 0.2, 0.2, 0.2], [round(w, 6) for w in waits])
+
+    def test_ebusy_retries_do_not_back_off(self):
+        # Fixture
+        cam = self.cam()
+        waits = self._record_retry_waits()
+        answers = [FirmwareErrno.EBUSY] * 4
+
+        def handler(endpoint_id, request):
+            if answers:
+                return [(answers.pop(), request[:2])]
+            return [(0, ok(request))]
+        self.fw.handler = handler
+
+        # Test
+        cam.set('a', True, timeout=10)
+
+        # Assert
+        self.assertEqual([0.01] * 4, waits)
+
+    def test_enobufs_retry_never_waits_past_the_deadline(self):
+        # Fixture
+        self.fw.handler = lambda endpoint_id, request: [(FirmwareErrno.ENOBUFS, request[:2])]
+        cam = self.cam()
+
+        # Test
+        start = time.monotonic()
+        with self.assertRaises(ApiserviceBusyError):
+            cam.get('a', timeout=0.5)
+
+        # Assert
+        self.assertLess(time.monotonic() - start, 0.7)
+        self.assertGreater(len(self.fw.requests), 1)
+
     def test_ebusy_is_retried_with_a_new_id(self):
         # Fixture
         def handler(endpoint_id, request):

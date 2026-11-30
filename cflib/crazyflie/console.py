@@ -27,7 +27,7 @@ Crazyflie console is used to receive characters printed using printf
 from the firmware.
 
 The Crazyflie can have several consoles. Each one has a path, such as
-`cf:stm32` for the Crazyflie's own STM32 or `deck:bcCam` for the Camera Deck.
+`cf:stm32` for the Crazyflie's own STM32 or `deck:bcCam` for the WiFi Camera Deck.
 `Console.list()` returns the paths of the connected Crazyflie and
 `Console.open()` starts receiving one of them:
 

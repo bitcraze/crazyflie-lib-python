@@ -23,7 +23,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 Shows the consoles of a Crazyflie, such as the Crazyflie's own console
-(cf:stm32) and the Camera Deck's console (deck:bcCam).
+(cf:stm32) and the WiFi Camera Deck's console (deck:bcCam).
 
 The example connects to a Crazyflie, lists its consoles and prints the output
 of every console, each line prefixed with the console's path. It starts with

@@ -3,7 +3,7 @@ title: API Service endpoints
 page_id: apiservice_endpoints
 ---
 
-Some devices on a Crazyflie, such as the Camera Deck, have settings and commands of their own. They serve them
+Some devices on a Crazyflie, such as the WiFi Camera Deck, have settings and commands of their own. They serve them
 through the API Service protocol (`bitcraze.api`), and the Crazyflie makes them available on CRTP port 10, the
 API Service bridge. Each such device is an *API Service endpoint*, named by a path such as `deck:bcCam`. Inside an endpoint,
 values are named by paths too, such as `stream.mjpeg_quality`.
@@ -105,7 +105,7 @@ before anything is sent, such as a message too large, are raised by `submit()` i
 
 ## Change notifications
 
-An endpoint can report when one of its values changes, for example when setting one Camera Deck setting changes
+An endpoint can report when one of its values changes, for example when setting one WiFi Camera Deck setting changes
 another one. The Crazyflie forwards these notifications once the client asks for them:
 
 ```python

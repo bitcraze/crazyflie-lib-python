@@ -23,11 +23,16 @@
 This class is used to turn the power of the Crazyflie on and off via
 a Crazyradio.
 """
+import logging
 import time
 
 import cflib.crtp
 from cflib.crtp.crtpstack import CRTPPacket
 from cflib.crtp.radiodriver import RadioManager
+from cflib.utils.reset_init import BootloaderRebootRefusedError
+from cflib.utils.reset_init import ResetInitReplyFilter
+
+logger = logging.getLogger(__name__)
 
 
 class PowerSwitch:
@@ -36,6 +41,10 @@ class PowerSwitch:
     BOOTLOADER_CMD_SYSON = 0x03
     BOOTLOADER_CMD_RESET_INIT = 0xFF
     BOOTLOADER_CMD_RESET = 0xF0
+
+    NRF51_TARGET = 0xFE
+    RESET_INIT_REPLY_TIMEOUT = 1.0  # seconds
+    RESET_INIT_POLL_PERIOD = 0.01  # seconds
 
     def __init__(self, uri):
         self.uri = uri
@@ -80,23 +89,107 @@ class PowerSwitch:
         self._send(self.BOOTLOADER_CMD_RESET, [1])
 
     def reboot_to_bootloader(self):
-        """Reboot the platform and start the bootloader"""
-        self._send(self.BOOTLOADER_CMD_RESET_INIT)
+        """Reboot the platform and start the bootloader
+
+        Raise BootloaderRebootRefusedError if the Crazyflie refuses to reboot
+        to the bootloader over radio (radio bootloader lock active without
+        USB). The reboot is then not attempted.
+        """
+        reply = self._reset_init()
+        if reply is None:
+            # nRF51 firmware older than 2020.09 answers bootloader packets with
+            # an empty ack, the reply can not be fetched this way. The nRF51
+            # enforces the radio bootloader lock itself, reset anyway.
+            logger.warning('No answer to the reboot request from %s, rebooting anyway', self.uri)
+        elif reply.bootloader_refused:
+            raise BootloaderRebootRefusedError()
+        self._drain_link()
         self._send(self.BOOTLOADER_CMD_RESET, [0])
 
     def close(self):
         if self.link:
             self.link.close()
 
+    def _open_radio(self):
+        cr = RadioManager.open(devid=self.devid)
+        cr.set_channel(self.channel)
+        cr.set_data_rate(self.datarate)
+        cr.set_address(self.address)
+        cr.set_arc(3)
+        return cr
+
+    def _drain_link(self):
+        """
+        Drop packets left in the link receive queue, for instance the late ack
+        of a RESET_INIT, so that the next _send() gets its own ack.
+        """
+        if self.link:
+            for _ in range(100):
+                if self.link.receive_packet(0) is None:
+                    break
+
+    def _reset_init(self):
+        """
+        Send RESET_INIT and wait for the reply.
+
+        Return the reply, or None if the Crazyflie acked but no reply was
+        received. Raise an Exception if nothing was acked.
+
+        The reply is queued by the nRF51 and comes in the ack of a later
+        packet. RESET_INIT is re-sent to poll for it: the nRF51 answers a
+        bootloader (0xFE) packet with the next queued packet, whatever the
+        safelink state. A null packet would not work when safelink was left
+        enabled by an earlier connection, the nRF51 would see it as a
+        retransmission and repeat its previous ack.
+
+        Replies to earlier requests can still be queued, with an outdated
+        status, see ResetInitReplyFilter. If no up to date reply is received
+        before the timeout, the last reply is used.
+        """
+        reset_init = [self.NRF51_TARGET, self.BOOTLOADER_CMD_RESET_INIT]
+        deadline = time.time() + self.RESET_INIT_REPLY_TIMEOUT
+        replies = ResetInitReplyFilter(self.NRF51_TARGET)
+        acked = False
+
+        if not self.link:
+            cr = self._open_radio()
+            try:
+                while time.time() < deadline:
+                    res = cr.send_packet([0xf3] + reset_init)
+                    replies.request_sent()
+                    if res and res.ack:
+                        acked = True
+                        reply = replies.radio_ack(res.data)
+                        if reply is not None:
+                            return reply
+                    time.sleep(self.RESET_INIT_POLL_PERIOD)
+            finally:
+                cr.close()
+        else:
+            while time.time() < deadline:
+                self.link.send_packet(CRTPPacket(0xFF, reset_init))
+                replies.request_sent()
+                pk = self.link.receive_packet(0.1)
+                if pk is not None:
+                    acked = True
+                    reply = replies.crtp_packet(pk)
+                    if reply is not None:
+                        return reply
+                    time.sleep(self.RESET_INIT_POLL_PERIOD)
+
+        if not acked:
+            raise Exception(
+                'Failed to connect to Crazyflie at {}'.format(self.uri))
+
+        if replies.last is not None:
+            logger.warning('Could not make sure the RESET_INIT reply is up to date, using the last one')
+        return replies.last
+
     def _send(self, cmd, data=[]):
         if not self.link:
             packet = [0xf3, 0xfe, cmd] + data
 
-            cr = RadioManager.open(devid=self.devid)
-            cr.set_channel(self.channel)
-            cr.set_data_rate(self.datarate)
-            cr.set_address(self.address)
-            cr.set_arc(3)
+            cr = self._open_radio()
 
             success = False
             for i in range(50):

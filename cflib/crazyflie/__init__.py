@@ -43,6 +43,7 @@ from threading import Timer
 import cflib.crtp
 from .apiservice import Apiservice
 from .appchannel import Appchannel
+from .camera import Camera
 from .commander import Commander
 from .console import Console
 from .extpos import Extpos
@@ -128,6 +129,7 @@ class Crazyflie():
         self.link_statistics = LinkStatistics(self)
         self.supervisor = Supervisor(self)
         self.apiservice = Apiservice(self)
+        self.camera = Camera(self)
 
         self.link_uri = ''
 

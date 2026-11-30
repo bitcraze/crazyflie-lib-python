@@ -134,7 +134,7 @@ class Cloader:
                 self.link.send_packet(pk)
                 continue
             if answer.port == 15 and answer.channel == 3 and len(answer.data) > 2:
-                if struct.unpack('<BB', pk.data[0:2]) != (target_id, 0xFF):
+                if struct.unpack('<BB', answer.data[0:2]) != (target_id, 0xFF):
                     continue
                 pk = CRTPPacket(0xff, [target_id, 0xf0, 0x01])
                 self.link.send_packet(pk)

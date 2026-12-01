@@ -40,8 +40,7 @@ import logging
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
 from cflib.crazyflie.apiservice import ApiserviceError
-from cflib.crazyflie.apiservice import ValueType
-from cflib.crazyflie.apiservice_storage import stored
+from cflib.crazyflie.camera import ENDPOINT_PATH
 from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
 from cflib.utils import uri_helper
 
@@ -49,14 +48,13 @@ from cflib.utils import uri_helper
 logging.basicConfig(level=logging.ERROR)
 
 
-def store_and_run(apiservice, name, exposure):
-    camera = apiservice.endpoint('deck:bcCam')
-
+def store_and_run(camera, name, exposure):
     # The calls on script are the script. Nothing is sent until the commit,
-    # which replaces any earlier version stored under that name.
-    script = stored(camera, name)
-    script.set('camera.auto_exposure', False)
-    script.set('camera.exposure', exposure, ValueType.U32)  # in microseconds
+    # which replaces any earlier version stored under that name. cf.camera
+    # gives each setting its wire type, so plain Python values are enough.
+    script = camera.stored(name)
+    camera.auto_exposure.record(script, False)
+    camera.exposure.record(script, exposure)  # in microseconds
 
     # Write it to the Crazyflie, which runs it each time the deck comes up,
     # and run it now too.
@@ -89,14 +87,14 @@ def main():
     cflib.crtp.init_drivers()
 
     with SyncCrazyflie(args.uri, cf=Crazyflie(rw_cache='./cache')) as scf:
-        apiservice = scf.cf.apiservice
+        storage = scf.cf.apiservice.storage
         try:
             if args.delete:
-                apiservice.storage.delete('deck:bcCam', args.name)
-                print(f'Deleted deck:bcCam/{args.name}')
+                storage.delete(ENDPOINT_PATH, args.name)
+                print(f'Deleted {ENDPOINT_PATH}/{args.name}')
             else:
-                store_and_run(apiservice, args.name, args.exposure)
-            show_store(apiservice.storage)
+                store_and_run(scf.cf.camera, args.name, args.exposure)
+            show_store(storage)
         except (ApiserviceError, ValueError, TypeError) as e:
             print(f'{type(e).__name__}: {e}')
 

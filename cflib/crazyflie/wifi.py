@@ -52,6 +52,7 @@ from .apiservice import ApiserviceError
 from .apiservice import ApiserviceErrorCode
 from .apiservice import EndpointError
 from .apiservice import ValueType
+from .camera import ENDPOINT_PATH as CAMERA_ENDPOINT_PATH
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'WifiAuth', 'WifiError',
@@ -61,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 # The API Service endpoints that serve the wifi.* paths. A new deck with WiFi
 # is added here.
-WIFI_ENDPOINTS = ('deck:bcCam',)
+WIFI_ENDPOINTS = (CAMERA_ENDPOINT_PATH,)
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5

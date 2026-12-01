@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-WiFi of a deck (cf.wifi), such as the camera deck.
+WiFi of a deck (cf.wifi), such as the WiFi Camera Deck.
 
 Scans for access points, stores the network to join on the deck, joins it and
 leaves it. Each call runs the whole exchange with the deck through

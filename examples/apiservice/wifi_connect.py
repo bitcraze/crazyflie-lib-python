@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-Connect the camera deck to a WiFi network.
+Connect the WiFi Camera Deck to a WiFi network.
 
     python3 wifi_connect.py
     python3 wifi_connect.py --uri usb://0
@@ -112,7 +112,7 @@ def ask_password(ap):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Connect the camera deck to a WiFi network.')
+    parser = argparse.ArgumentParser(description='Connect the WiFi Camera Deck to a WiFi network.')
     parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
                         help='Crazyflie URI (default: CFLIB_URI or radio://0/80/2M/E7E7E7E7E7)')
     parser.add_argument('--scan-timeout', type=float, default=15.0,

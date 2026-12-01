@@ -24,7 +24,7 @@
 """
 API storage (cf.apiservice.storage): scripts of SET and CMD steps that the
 Crazyflie keeps in its EEPROM and replays to an endpoint each time that
-endpoint comes up, for example the Camera Deck settings after a power cycle.
+endpoint comes up, for example the WiFi Camera Deck settings after a power cycle.
 
 The store is the endpoint cf:stm32 (contract bitcraze.storage). A script is
 recorded on the client with stored(), then written in one go:
@@ -99,7 +99,7 @@ STORE_MAJOR = 0
 # step answered busy is sent again unchanged every 100 ms, and never later
 # than 3 s after its first send, so a busy step adds up to about 3 s: one
 # answered busy throughout fails after about 3.0 s. Only when its last send
-# gets no answer does it take longer: about 4.1 s on the Camera Deck (1 s
+# gets no answer does it take longer: about 4.1 s on the WiFi Camera Deck (1 s
 # link timeout), or about 8.1 s when the store's 5 s step guard ends it. The
 # first failed step stops its script.
 #

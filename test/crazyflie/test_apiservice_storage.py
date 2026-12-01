@@ -498,7 +498,7 @@ class StoredScriptTest(StorageTestBase):
         self.assertIs(self.sut.storage, script._storage)
 
     def test_step_too_large_for_the_endpoint(self):
-        # Fixture: the Camera Deck takes 64 B requests
+        # Fixture: the WiFi Camera Deck takes 64 B requests
         self.fw.limits[CAM_ID] = (64, 64)
         script = stored(self.cam())
         script.set('a', 'x' * 58)  # 2 + 2 + 2 + 58 = 64

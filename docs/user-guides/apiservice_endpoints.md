@@ -16,9 +16,9 @@ It prints the endpoints and reads or writes a path on one of them.
 [examples/apiservice/apiservice_notify.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_notify.py)
 prints the changes an endpoint reports, see [Change notifications](#change-notifications).
 [examples/apiservice/stored_camera_settings.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/stored_camera_settings.py)
-stores Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
+stores WiFi Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
 [examples/apiservice/wifi_connect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_connect.py)
-connects the camera deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
+connects the WiFi Camera Deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
 and enter its password, sends the credentials to the deck, joins the network and prints the IP settings.
 [examples/apiservice/wifi_disconnect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_disconnect.py)
 makes the deck leave the network.
@@ -140,7 +140,7 @@ cam.set_notify(True)
 
 A deck forgets its settings when it powers down. *API storage* keeps them in the Crazyflie instead: a *script* of
 `set()` and `cmd()` steps for one endpoint, saved in the Crazyflie's EEPROM. The Crazyflie runs an endpoint's
-scripts each time that endpoint comes up, for example when the Camera Deck has booted, so the deck gets its
+scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
 of a connection checks that `cf:stm32` serves `bitcraze.storage` with major version 0 (any minor version), under
@@ -201,13 +201,13 @@ repeat**, such as setting a value, not commands that start or toggle something.
 
 **Settings that depend on each other belong in one script.** Inside a script, the steps run in the order they were
 recorded, and a failed step skips the rest of the script. Between scripts, the only order is the alphabetical order
-of their names. For example, the Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
+of their names. For example, the WiFi Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
 turning auto exposure off and setting the exposure go in one `stored()` script, as above. Stored as two single
 settings (below), they would run in the right order only because `camera.auto_exposure` happens to sort before
 `camera.exposure`, and the exposure would still be sent when turning auto exposure off had failed.
 
 Sizes are checked as each step is recorded, so a step that does not fit raises `MessageTooLargeError` at the line
-that adds it, and nothing is written. A step must fit the endpoint's `max_request` (64 bytes for the Camera Deck),
+that adds it, and nothing is written. A step must fit the endpoint's `max_request` (64 bytes for the WiFi Camera Deck),
 a script must fit the store's `max_script` (180 bytes of steps by default), and the whole `storage.write` request
 must fit the bridge's `max_message` (256 bytes by default) and what `cf:stm32` takes. That request holds 18 bytes
 of overhead, the script ID (the target path and the name) and the steps, so **the name length counts**: with a long
@@ -308,7 +308,7 @@ milliseconds. An endpoint that answers *busy* gets the step again, unchanged, ev
 
 * a step that is busy for a while and then succeeds adds up to about 3 s;
 * a step answered busy throughout fails after about 3.0 s;
-* only when the last send gets no answer does a step take longer: about 4.1 s on the Camera Deck (its link times
+* only when the last send gets no answer does a step take longer: about 4.1 s on the WiFi Camera Deck (its link times
   out after 1 s), or about 8.1 s when the store's 5 s step guard ends it;
 * the first failed step stops its script, so a script takes at most one such failure.
 
@@ -384,7 +384,7 @@ say which one.
 
 ## WiFi
 
-`cf.wifi` configures the WiFi of a deck, such as the Camera Deck, on top of `cf.apiservice`. Each call runs the whole
+`cf.wifi` configures the WiFi of a deck, such as the WiFi Camera Deck, on top of `cf.apiservice`. Each call runs the whole
 exchange with the deck and returns the result, so a script does not use paths or encodings.
 
 ```python

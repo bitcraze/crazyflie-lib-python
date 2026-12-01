@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-Make the camera deck leave its WiFi network.
+Make the WiFi Camera Deck leave its WiFi network.
 
     python3 wifi_disconnect.py
     python3 wifi_disconnect.py --uri usb://0
@@ -48,7 +48,7 @@ logging.basicConfig(level=logging.ERROR)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Make the camera deck leave its WiFi network.')
+    parser = argparse.ArgumentParser(description='Make the WiFi Camera Deck leave its WiFi network.')
     parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
                         help='Crazyflie URI (default: CFLIB_URI or radio://0/80/2M/E7E7E7E7E7)')
     args = parser.parse_args()

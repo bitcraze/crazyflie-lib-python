@@ -83,7 +83,7 @@ def networks(access_points):
 
 
 def print_networks(aps):
-    print(f'  {"#":>3}  {"SSID":32}  {"RSSI":>5}  {"Ch":>3}  Security')
+    print('  {:>3}  {:32}  {:>5}  {:>3}  Security'.format('#', 'SSID', 'RSSI', 'Ch'))
     for i, ap in enumerate(aps, start=1):
         print(f'  {i:3}  {ssid_text(ap.ssid):32}  {ap.rssi:5}  {ap.channel:3}  {auth_text(ap.auth)}')
 

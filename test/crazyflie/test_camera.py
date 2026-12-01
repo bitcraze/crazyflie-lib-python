@@ -174,11 +174,11 @@ class GetSetTest(CameraTestBase):
 
     def test_set_sends_the_wire_type(self):
         self.camera.exposure.set(10000, timeout=2)
-        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, 2)
+        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, 2, stored=False)
 
     def test_set_bool(self):
         self.camera.color.set(False)
-        self.endpoint.set.assert_called_once_with('camera.color', False, ValueType.BOOL, None)
+        self.endpoint.set.assert_called_once_with('camera.color', False, ValueType.BOOL, None, stored=False)
 
     def test_bool_for_an_int_setting_sends_nothing(self):
         with self.assertRaises(TypeError):
@@ -205,7 +205,8 @@ class GetSetTest(CameraTestBase):
     def test_set_through_a_real_codec_rejects_out_of_range(self):
         # The range check is the codec's: run the setting against it
         from cflib.crazyflie.apiservice_codec import build_set
-        self.endpoint.set.side_effect = lambda path, value, value_type, timeout: build_set(0, path, value, value_type)
+        self.endpoint.set.side_effect = lambda path, value, value_type, timeout, stored: build_set(
+            0, path, value, value_type)
         self.camera.red_gain.set(1023)
         with self.assertRaises(ValueError):
             self.camera.red_gain.set(70000)
@@ -223,7 +224,8 @@ class FramingTest(CameraTestBase):
 
     def test_set_encodes(self):
         self.camera.framing.set(FRAMING)
-        self.endpoint.set.assert_called_once_with('camera.framing', FRAMING_BYTES, ValueType.BYTES, None)
+        self.endpoint.set.assert_called_once_with('camera.framing', FRAMING_BYTES, ValueType.BYTES, None,
+                                                  stored=False)
 
     def test_defaults_are_one(self):
         self.assertEqual(CameraFraming(Rect(0, 0, 1280, 720)),
@@ -257,7 +259,7 @@ class ZoneWeightsTest(CameraTestBase):
     def test_set_sends_sixteen_bytes_row_by_row(self):
         self.camera.auto_exposure_zone_weights.set(ZONES)
         self.endpoint.set.assert_called_once_with(
-            'camera.auto_exposure_zone_weights', ZONE_BYTES, ValueType.BYTES, None)
+            'camera.auto_exposure_zone_weights', ZONE_BYTES, ValueType.BYTES, None, stored=False)
 
     def test_lists_work_too(self):
         self.camera.auto_exposure_zone_weights.set([list(row) for row in ZONES])
@@ -295,6 +297,69 @@ class ReadAllTest(CameraTestBase):
         self.assertEqual(values['auto_exposure_zone_weights'], ZONES)
         self.assertEqual(values['frame_rate'], 7)
         self.assertIs(values['color'], True)
+
+
+class StoreTest(CameraTestBase):
+
+    def test_plain_set_does_not_store(self):
+        self.camera.exposure.set(10000)
+        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, None, stored=False)
+
+    def test_set_stored_is_passed_on(self):
+        self.camera.exposure.set(10000, 2, stored=True)
+        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, 2, stored=True)
+
+    def test_set_stored_encodes(self):
+        self.camera.framing.set(FRAMING, stored=True)
+        self.endpoint.set.assert_called_once_with('camera.framing', FRAMING_BYTES, ValueType.BYTES, None,
+                                                  stored=True)
+
+    def test_unstore_deletes_the_script_named_with_the_path(self):
+        self.camera.exposure.unstore(timeout=3)
+        self.cf.apiservice.storage.delete.assert_called_once_with(ENDPOINT_PATH, 'camera.exposure', 3)
+
+    def test_unstore_works_without_the_deck(self):
+        self.remove_deck()
+        self.camera.exposure.unstore()
+        self.cf.apiservice.storage.delete.assert_called_once()
+
+    def test_unstore_of_a_path_too_long_for_a_script_name(self):
+        with self.assertRaises(ValueError):
+            self.camera.auto_exposure_converge_range.unstore()
+        self.cf.apiservice.storage.delete.assert_not_called()
+
+    def test_stored_gives_a_script_of_the_deck(self):
+        script = self.camera.stored('fixed_exposure', timeout=1)
+        self.cf.apiservice.storage.stored.assert_called_once_with(self.endpoint, 'fixed_exposure')
+        self.assertIs(script, self.cf.apiservice.storage.stored.return_value)
+
+    def test_stored_without_the_deck(self):
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.stored('fixed_exposure')
+
+    def test_record_adds_typed_encoded_steps(self):
+        script = MagicMock()
+        self.camera.auto_exposure.record(script, False)
+        self.camera.exposure.record(script, 10000)
+        self.camera.auto_exposure_zone_weights.record(script, ZONES)
+        self.assertEqual(script.set.call_args_list, [
+            unittest.mock.call('camera.auto_exposure', False, ValueType.BOOL),
+            unittest.mock.call('camera.exposure', 10000, ValueType.U32),
+            unittest.mock.call('camera.auto_exposure_zone_weights', ZONE_BYTES, ValueType.BYTES),
+        ])
+
+    def test_record_checks_the_value(self):
+        script = MagicMock()
+        with self.assertRaises(TypeError):
+            self.camera.exposure.record(script, True)
+        with self.assertRaises(ValueError):
+            self.camera.framing.record(script, 'not a framing')
+        script.set.assert_not_called()
+
+    def test_read_only_has_no_store(self):
+        self.assertFalse(hasattr(self.camera.frame_rate, 'record'))
+        self.assertFalse(hasattr(self.camera.frame_rate, 'unstore'))
 
 
 class CrazyflieAttributeTest(unittest.TestCase):

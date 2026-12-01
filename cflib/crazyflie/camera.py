@@ -42,6 +42,10 @@ setting. The WiFi Camera Deck checks the meaning of a value, and rejects a
 bad one with EndpointError (INVALID_VALUE and a detail text). A manual
 setting that an auto mode controls, such as exposure while auto_exposure is
 on, is rejected with EndpointError (COMMAND_REJECTED).
+
+Settings can be stored in the Crazyflie, which sets them again each time the
+WiFi Camera Deck comes up: set(value, stored=True) for one setting, or
+Camera.stored() and record() for several in a script.
 """
 from __future__ import annotations
 
@@ -57,10 +61,13 @@ from .apiservice import UnexpectedResponseError
 from .apiservice import UnknownEndpointError
 from .apiservice import ValueType
 from .apiservice_codec import MalformedValueError
+from .apiservice_storage import path_script_name
 
 if TYPE_CHECKING:
     from . import Crazyflie
     from .apiservice import ApiserviceEndpoint
+    from .apiservice_storage import Storage
+    from .apiservice_storage import StoredScript
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSetting', 'CameraFraming',
@@ -185,16 +192,38 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
         super().__init__(camera, path, value_type, decode)
         self._encode = encode
 
-    def set(self, value: T, timeout: float | None = None) -> None:
+    def set(self, value: T, timeout: float | None = None, *, stored: bool = False) -> None:
         """Write the value to the WiFi Camera Deck.
 
         Raises TypeError or ValueError, with nothing sent, when the value
         does not fit the setting.
+
+        With stored=True the value is also stored in the Crazyflie, which sets
+        it again each time the WiFi Camera Deck comes up. It is stored as a
+        one-step script named after the path, see ApiserviceEndpoint.set() for
+        the details and errors. A path longer than a script name (31
+        characters) raises ValueError before anything is sent: record such a
+        setting with record() in a script from Camera.stored() instead.
         """
+        self._camera.endpoint(timeout).set(self.path, self._wire_value(value), self.value_type, timeout,
+                                           stored=stored)
+
+    def unstore(self, timeout: float | None = None) -> None:
+        """Delete the value stored by set(..., stored=True).
+
+        Not an error when nothing is stored. Works also without a WiFi Camera
+        Deck on the connection.
+        """
+        self._camera._storage().delete(ENDPOINT_PATH, path_script_name(self.path), timeout)
+
+    def record(self, script: StoredScript, value: T) -> None:
+        """Add a SET of the value to a stored script, see Camera.stored()"""
+        script.set(self.path, self._wire_value(value), self.value_type)
+
+    def _wire_value(self, value: T) -> Any:
         if self.value_type in _INT_TYPES and isinstance(value, bool):
             raise TypeError('{} takes an int, not a bool'.format(self.path))
-        wire_value = self._encode(value) if self._encode else value
-        self._camera.endpoint(timeout).set(self.path, wire_value, self.value_type, timeout)
+        return self._encode(value) if self._encode else value
 
 
 class Camera:
@@ -328,6 +357,24 @@ class Camera:
             raise
         except UnknownEndpointError:
             raise CameraNotFoundError('No WiFi Camera Deck ({!r}) on this connection'.format(ENDPOINT_PATH)) from None
+
+    def stored(self, name: str = '', timeout: float | None = None) -> StoredScript:
+        """A script of WiFi Camera Deck settings to store in the Crazyflie.
+
+        The Crazyflie runs it each time the WiFi Camera Deck comes up. Add
+        settings with CameraSetting.record(), in the order they must run:
+
+            with cam.stored('fixed_exposure') as script:
+                cam.auto_exposure.record(script, False)
+                cam.exposure.record(script, 10000)
+
+        The script is written at the end of the with block, or by
+        script.commit(). See apiservice_storage.stored() for the rules.
+        """
+        return self._storage().stored(self.endpoint(timeout), name)
+
+    def _storage(self) -> Storage:
+        return self._cf.apiservice.storage
 
     def is_present(self, timeout: float | None = None) -> bool:
         """True when the Crazyflie lists a WiFi Camera Deck.

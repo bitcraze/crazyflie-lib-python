@@ -35,8 +35,10 @@ cf.apiservice and returns the result.
         wifi.set_credentials('my-network', 'my-password')
         ip = wifi.connect()
 
-The deck is any API Service endpoint that serves the wifi.* paths, from the
-list WIFI_ENDPOINTS.
+The deck is the API Service endpoint that serves the WIFI_CONTRACT contract,
+whatever the namespace it mounts it at. The contract is trusted-write: the
+calls that change something (all but state() and ip_info()) need a USB
+connection, and raise TrustedLinkRequiredError over the radio.
 """
 import logging
 import time
@@ -48,20 +50,21 @@ from typing import List
 from typing import NamedTuple
 from typing import Union
 
+from .apiservice import AmbiguousContractError
 from .apiservice import ApiserviceError
 from .apiservice import ApiserviceErrorCode
+from .apiservice import ContractNotFoundError
 from .apiservice import EndpointError
 from .apiservice import ValueType
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'WifiAuth', 'WifiError',
-           'WifiConnectError', 'WifiScanError', 'WifiNotAvailableError', 'WIFI_ENDPOINTS']
+           'WifiConnectError', 'WifiScanError', 'WifiNotAvailableError', 'WIFI_CONTRACT']
 
 logger = logging.getLogger(__name__)
 
-# The API Service endpoints that serve the wifi.* paths. A new deck with WiFi
-# is added here.
-WIFI_ENDPOINTS = ('deck:bcCam',)
+# The contract this module speaks
+WIFI_CONTRACT = 'bitcraze.wifi@0.1'
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5
@@ -129,7 +132,7 @@ class WifiError(Exception):
 
 
 class WifiNotAvailableError(WifiError):
-    """No WiFi endpoint, or more than one, in the catalog of the connection"""
+    """No endpoint, or more than one, serves WIFI_CONTRACT on the connection"""
 
 
 class WifiScanError(WifiError):
@@ -174,7 +177,7 @@ class Wifi:
     def __init__(self, crazyflie):
         self._cf = crazyflie
         self._lock = Lock()
-        self._endpoint_cache = None
+        self._binding_cache = None
         self._cf.disconnected.add_callback(self._disconnected)
         self._cf.connection_lost.add_callback(self._disconnected)
 
@@ -184,7 +187,7 @@ class Wifi:
         Raises TimeoutError if the scan does not finish within timeout seconds,
         and WifiScanError if the deck reports a failed scan.
         """
-        endpoint = self._endpoint()
+        wifi = self._binding()
         deadline = time.monotonic() + timeout
 
         def start():
@@ -192,22 +195,22 @@ class Wifi:
             # scans to join its network.
             while True:
                 try:
-                    endpoint.cmd('wifi.scan')
+                    wifi.cmd('scan')
                     return
                 except EndpointError as e:
                     if e.code != ApiserviceErrorCode.BUSY or time.monotonic() + RETRY_INTERVAL >= deadline:
                         raise
                 time.sleep(RETRY_INTERVAL)
 
-        state = self._wait(endpoint, 'wifi.scan_state', lambda s: s != _SCAN_STATE_SCANNING, start, deadline,
+        state = self._wait(wifi, 'scan_state', lambda s: s != _SCAN_STATE_SCANNING, start, deadline,
                            'The scan did not finish within {} s'.format(timeout))
         if state == _SCAN_STATE_FAILED:
             raise WifiScanError('The scan failed on the deck')
         if state != _SCAN_STATE_DONE:
             raise WifiScanError('Unexpected scan state {}'.format(state))
 
-        count = endpoint.get('wifi.scan_count')
-        access_points = [_decode_access_point(endpoint.cmd('wifi.scan_result', i, ValueType.U8))
+        count = wifi.get('scan_count')
+        access_points = [_decode_access_point(wifi.cmd('scan_result', i, ValueType.U8))
                          for i in range(count)]
         return sorted(access_points, key=lambda ap: ap.rssi, reverse=True)
 
@@ -220,9 +223,9 @@ class Wifi:
         """
         if isinstance(ssid, str):
             ssid = ssid.encode('utf-8')
-        endpoint = self._endpoint()
-        endpoint.set('wifi.ssid', bytes(ssid), ValueType.BYTES)
-        endpoint.set('wifi.password', password, ValueType.STRING)
+        wifi = self._binding()
+        wifi.set('ssid', bytes(ssid), ValueType.BYTES)
+        wifi.set('password', password, ValueType.STRING)
 
     def connect(self, timeout=30.0) -> IPv4Address:
         """Join the stored network and wait until the deck has an IP address.
@@ -232,55 +235,55 @@ class Wifi:
         timeout the deck is stopped with disconnect() and TimeoutError is
         raised.
         """
-        endpoint = self._endpoint()
+        wifi = self._binding()
         deadline = time.monotonic() + timeout
         done = (WifiState.GOT_IP, WifiState.FAILED)
         try:
-            state = self._wait(endpoint, 'wifi.state', lambda s: s in done, lambda: endpoint.cmd('wifi.connect'),
+            state = self._wait(wifi, 'state', lambda s: s in done, lambda: wifi.cmd('connect'),
                                deadline, 'No IP address within {} s'.format(timeout))
         except TimeoutError:
-            self._stop(endpoint)
+            self._stop(wifi)
             raise
         if state == WifiState.FAILED:
-            raise WifiConnectError(_enum_or_int(WifiFailReason, endpoint.get('wifi.fail_reason')))
-        return IPv4Address(endpoint.get('wifi.ip'))
+            raise WifiConnectError(_enum_or_int(WifiFailReason, wifi.get('fail_reason')))
+        return IPv4Address(wifi.get('ip'))
 
     def disconnect(self) -> None:
         """Leave the network. The deck stops rejoining it."""
-        self._endpoint().cmd('wifi.disconnect')
+        self._binding().cmd('disconnect')
 
     def state(self) -> WifiState:
         """The current connection state"""
-        return _enum_or_int(WifiState, self._endpoint().get('wifi.state'))
+        return _enum_or_int(WifiState, self._binding().get('state'))
 
     def ip_info(self) -> IpInfo:
         """The current IP address, netmask, gateway and DNS server"""
-        endpoint = self._endpoint()
-        return IpInfo(*(IPv4Address(endpoint.get(path))
-                        for path in ('wifi.ip', 'wifi.netmask', 'wifi.gateway', 'wifi.dns')))
+        wifi = self._binding()
+        return IpInfo(*(IPv4Address(wifi.get(path))
+                        for path in ('ip', 'netmask', 'gateway', 'dns')))
 
-    def _endpoint(self):
-        """The WiFi endpoint of this connection, looked up on first use"""
+    def _binding(self):
+        """The ContractBinding of WIFI_CONTRACT on this connection, looked up on first use"""
         with self._lock:
-            if self._endpoint_cache is not None:
-                return self._endpoint_cache
-        found = [e for e in self._cf.apiservice.endpoints() if e.path in WIFI_ENDPOINTS]
-        if not found:
-            raise WifiNotAvailableError('No WiFi endpoint found, looked for {}'.format(', '.join(WIFI_ENDPOINTS)))
-        if len(found) > 1:
-            raise WifiNotAvailableError(
-                'More than one WiFi endpoint found: {}'.format(', '.join(e.path for e in found)))
+            if self._binding_cache is not None:
+                return self._binding_cache
+        try:
+            binding = self._cf.apiservice.contract(WIFI_CONTRACT)
+        except ContractNotFoundError as e:
+            raise WifiNotAvailableError(str(e)) from e
+        except AmbiguousContractError as e:
+            raise WifiNotAvailableError(str(e)) from e
         with self._lock:
-            self._endpoint_cache = found[0]
-        logger.info('WiFi endpoint: %s', found[0].path)
-        return found[0]
+            self._binding_cache = binding
+        logger.info('WiFi: %r', binding)
+        return binding
 
     def _disconnected(self, *args):
         with self._lock:
-            self._endpoint_cache = None
+            self._binding_cache = None
 
     @staticmethod
-    def _wait(endpoint, path, is_done, start, deadline, timeout_message):
+    def _wait(wifi, path, is_done, start, deadline, timeout_message):
         """Run start(), then wait until is_done(value of path), and return the value.
 
         Waits for a notification of path, and polls it in case the
@@ -292,28 +295,28 @@ class Wifi:
             if changed_path == path:
                 changed.set()
 
-        endpoint.notified.add_callback(on_change)
+        wifi.notified.add_callback(on_change)
         try:
             try:
-                endpoint.set_notify(True)
+                wifi.set_notify(True)
             except ApiserviceError:
                 pass  # No notifications: polling only
             start()
             while True:
                 changed.clear()
-                value = endpoint.get(path)
+                value = wifi.get(path)
                 if is_done(value):
                     return value
                 if time.monotonic() >= deadline:
                     raise TimeoutError(timeout_message)
                 changed.wait(max(0.0, min(POLL_INTERVAL, deadline - time.monotonic())))
         finally:
-            endpoint.notified.remove_callback(on_change)
+            wifi.notified.remove_callback(on_change)
 
     @staticmethod
-    def _stop(endpoint):
+    def _stop(wifi):
         """Stop a join, without hiding the error that caused it"""
         try:
-            endpoint.cmd('wifi.disconnect')
+            wifi.cmd('disconnect')
         except ApiserviceError as e:
             logger.warning('Could not stop the join: %s', e)

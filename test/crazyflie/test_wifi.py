@@ -29,12 +29,17 @@ from ipaddress import IPv4Address
 from unittest import mock
 
 from cflib.crazyflie import wifi as wifi_module
+from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import ContractBinding
+from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import CrazyflieApiserviceError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import FirmwareErrno
+from cflib.crazyflie.apiservice import SchemaModule
 from cflib.crazyflie.apiservice import ValueType
+from cflib.crazyflie.apiservice_codec import parse_contract_spec
 from cflib.crazyflie.wifi import AccessPoint
 from cflib.crazyflie.wifi import IpInfo
 from cflib.crazyflie.wifi import Wifi
@@ -53,11 +58,19 @@ def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID):
     return bytes((len(ssid),)) + ssid + rssi.to_bytes(1, 'little', signed=True) + bytes((channel, auth)) + bssid
 
 
-class FakeEndpoint:
-    """The wifi.* paths of a deck. Commands run handlers that tests may replace."""
+WIFI_MODULE = SchemaModule('wifi', 'bitcraze.wifi', 0, 1, 1)
 
-    def __init__(self, path='deck:bcCam'):
+
+class FakeEndpoint:
+    """The wifi.* paths of a deck. Commands run handlers that tests may replace.
+
+    notified is the Caller of the wifi namespace: its paths are relative.
+    """
+
+    def __init__(self, path='deck:bcCam', modules=(WIFI_MODULE,)):
         self.path = path
+        self.modules = list(modules)
+        self._apiservice = self
         self.notified = Caller()
         self.notify_supported = True
         self.values = {
@@ -94,8 +107,11 @@ class FakeEndpoint:
             handler()
         return self.values[path]
 
-    def set(self, path, value, value_type=None, timeout=None):
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
         self.sets.append((path, value, value_type))
+
+    def _namespace_caller(self, endpoint_path, namespace):
+        return self.notified
 
     def cmd(self, path, arg=None, arg_type=None, timeout=None):
         self.calls.append(('cmd', path))
@@ -116,17 +132,24 @@ class FakeEndpoint:
         self.scan_results = results
         self.values['wifi.scan_count'] = len(results)
         self.values['wifi.scan_state'] = state
-        self.notified.call('wifi.scan_state', state)
+        self.notified.call('scan_state', state)
 
 
 class StubApiservice:
     def __init__(self, endpoints):
         self.endpoints_list = endpoints
-        self.endpoints_calls = 0
+        self.contract_calls = []
 
-    def endpoints(self, timeout=None):
-        self.endpoints_calls += 1
-        return list(self.endpoints_list)
+    def contract(self, contract, timeout=None):
+        self.contract_calls.append(contract)
+        spec = parse_contract_spec(contract)
+        found = [ContractBinding(endpoint, module) for endpoint in self.endpoints_list
+                 for module in endpoint.modules if module.satisfies(spec)]
+        if not found:
+            raise ContractNotFoundError(spec)
+        if len(found) > 1:
+            raise AmbiguousContractError(spec, found)
+        return found[0]
 
 
 class StubCrazyflie:
@@ -140,7 +163,7 @@ class WifiTestBase(unittest.TestCase):
 
     def setUp(self):
         self.endpoint = FakeEndpoint()
-        self.cf = StubCrazyflie([FakeEndpoint('deck:other'), self.endpoint])
+        self.cf = StubCrazyflie([FakeEndpoint('deck:other', ()), self.endpoint])
         self.wifi = Wifi(self.cf)
         # Keep the waits short
         patcher = mock.patch.object(wifi_module, 'POLL_INTERVAL', 0.01)
@@ -160,20 +183,31 @@ class EndpointLookupTest(WifiTestBase):
     def test_lookup_is_done_once_per_connection(self):
         self.wifi.state()
         self.wifi.state()
-        self.assertEqual(1, self.cf.apiservice.endpoints_calls)
+        self.assertEqual(['bitcraze.wifi@0.1'], self.cf.apiservice.contract_calls)
         self.cf.disconnected.call('uri')
         self.wifi.state()
-        self.assertEqual(2, self.cf.apiservice.endpoints_calls)
+        self.assertEqual(2, len(self.cf.apiservice.contract_calls))
+
+    def test_paths_are_under_the_namespace_of_the_contract(self):
+        self.endpoint.modules = [SchemaModule('radio', 'bitcraze.wifi', 0, 1, 1)]
+        self.endpoint.cmd_handlers['radio.disconnect'] = lambda: None
+        self.wifi.disconnect()
+        self.assertIn(('cmd', 'radio.disconnect'), self.endpoint.calls)
 
     def test_no_wifi_endpoint(self):
-        self.cf.apiservice.endpoints_list = [FakeEndpoint('deck:other')]
+        self.cf.apiservice.endpoints_list = [FakeEndpoint('deck:other', ())]
+        with self.assertRaises(WifiNotAvailableError):
+            self.wifi.state()
+
+    def test_other_version_is_not_used(self):
+        self.endpoint.modules = [SchemaModule('wifi', 'bitcraze.wifi', 0, 2, 1)]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
 
     def test_more_than_one_wifi_endpoint(self):
-        with mock.patch.object(wifi_module, 'WIFI_ENDPOINTS', ('deck:bcCam', 'deck:other')):
-            with self.assertRaises(WifiNotAvailableError):
-                self.wifi.state()
+        self.cf.apiservice.endpoints_list[0].modules = [WIFI_MODULE]
+        with self.assertRaises(WifiNotAvailableError):
+            self.wifi.state()
 
 
 class ScanTest(WifiTestBase):
@@ -267,7 +301,7 @@ class ConnectTest(WifiTestBase):
             if len(count) == polls:
                 self.endpoint.values['wifi.ip'] = bytes((192, 168, 1, 5))
                 self.endpoint.values['wifi.state'] = WifiState.GOT_IP
-                self.endpoint.notified.call('wifi.state', WifiState.GOT_IP)
+                self.endpoint.notified.call('state', WifiState.GOT_IP)
         self.endpoint.on_get['wifi.state'] = poll
 
     def fail_with(self, reason):

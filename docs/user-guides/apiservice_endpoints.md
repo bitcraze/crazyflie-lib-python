@@ -502,8 +502,10 @@ The deck keeps the credentials in RAM only, so they are set again after the deck
 password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`. When `connect()`
 fails, or times out, it therefore stops the deck with `disconnect()` before it raises.
 
-`cf.wifi` finds the deck in the endpoint catalog the first time it is used on a connection. It uses the endpoints listed
-in `cflib.crazyflie.wifi.WIFI_ENDPOINTS`, currently only `deck:bcCam`.
+`cf.wifi` finds the deck the first time it is used on a connection: the one endpoint that serves the contract
+`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The contract is
+trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
+`TrustedLinkRequiredError` over the radio. `state()` and `ip_info()` work over any link.
 
 The errors, in `cflib.crazyflie.wifi`:
 
@@ -511,7 +513,7 @@ The errors, in `cflib.crazyflie.wifi`:
 |-----------|------|
 | `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `NO_IP_ADDRESS` or `OTHER`. |
 | `WifiScanError` | The deck reported a failed scan. |
-| `WifiNotAvailableError` | No WiFi endpoint, or more than one, in the catalog. |
+| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`. |
 | `TimeoutError` | The scan or the join did not finish in time. |
 
 They derive from `WifiError`, except `TimeoutError`. The errors of `cf.apiservice` are raised as they are, for example

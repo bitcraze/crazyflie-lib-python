@@ -227,9 +227,10 @@ class Wifi:
     def connect(self, timeout=30.0) -> IPv4Address:
         """Join the stored network and wait until the deck has an IP address.
 
-        Returns the IP address. On a failed join, or at the timeout, the deck
-        is stopped with disconnect(), since it would otherwise keep retrying,
-        and WifiConnectError or TimeoutError is raised.
+        Returns the IP address. On a failed join WifiConnectError is raised,
+        and the deck keeps retrying until disconnect() is called. At the
+        timeout the deck is stopped with disconnect() and TimeoutError is
+        raised.
         """
         endpoint = self._endpoint()
         deadline = time.monotonic() + timeout
@@ -237,11 +238,11 @@ class Wifi:
         try:
             state = self._wait(endpoint, 'wifi.state', lambda s: s in done, lambda: endpoint.cmd('wifi.connect'),
                                deadline, 'No IP address within {} s'.format(timeout))
-            if state == WifiState.FAILED:
-                raise WifiConnectError(_enum_or_int(WifiFailReason, endpoint.get('wifi.fail_reason')))
-        except (WifiError, TimeoutError):
+        except TimeoutError:
             self._stop(endpoint)
             raise
+        if state == WifiState.FAILED:
+            raise WifiConnectError(_enum_or_int(WifiFailReason, endpoint.get('wifi.fail_reason')))
         return IPv4Address(endpoint.get('wifi.ip'))
 
     def disconnect(self) -> None:

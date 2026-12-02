@@ -27,7 +27,7 @@ Crazyflie keeps in its EEPROM and replays to an endpoint each time that
 endpoint comes up, for example the Camera Deck settings after a power cycle.
 
 The store is the endpoint cf:stm32 (contract bitcraze.storage). A script is
-recorded on the client with stored(), then written in one go:
+recorded on the client with stored(), then written by commit():
 
     cam = scf.cf.apiservice.endpoint('deck:bcCam')
     script = stored(cam, 'my_settings')
@@ -39,13 +39,23 @@ The code between stored() and commit() is the script: the steps are kept in
 the order they are recorded, and a commit replaces the whole script. Used as
 a context manager, stored() commits when the block ends and writes nothing
 if the block raises.
+
+A script that fits one storage.write request is written with it. From
+bitcraze.storage 0.2, a larger script, up to storage.max_script (1 KB by
+default), is written in a session of several requests: write_begin, chunks
+of whole steps, and write_commit, which replaces the old script only once
+every chunk is in. It is read back in pages of whole steps. The public API is
+the same either way.
 """
+import struct
+import threading
 import time
 import zlib
 from typing import List
 from typing import NamedTuple
 from typing import Union
 
+from .apiservice import ApiserviceBusyError
 from .apiservice import ApiserviceDisconnectedError
 from .apiservice import ApiserviceEndpoint
 from .apiservice import ApiserviceError
@@ -64,6 +74,7 @@ from .apiservice_codec import ContractTarget
 from .apiservice_codec import decode_read
 from .apiservice_codec import decode_results
 from .apiservice_codec import decode_schema_modules
+from .apiservice_codec import decode_script_id
 from .apiservice_codec import decode_script_list
 from .apiservice_codec import decode_step
 from .apiservice_codec import encode_script_id
@@ -79,6 +90,7 @@ __author__ = 'Bitcraze AB'
 __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'ContractTarget', 'ScriptInfo',
            'StepResult', 'ScriptResults', 'RunResults', 'ScriptNotFoundError', 'TargetOfflineError',
            'StoreFullError', 'StoreVersionError', 'SettingNotStoredError', 'SettingStoreUnknownError',
+           'PersistentStorageFullError', 'WriteSessionLostError', 'WriteInterruptedError',
            'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'DEFAULT_STORE_TIMEOUT',
            'DEFAULT_RUN_TIMEOUT', 'NO_ENDPOINT']
 
@@ -121,6 +133,32 @@ NO_ENDPOINT = 0xff
 # request the encoding allows: the argument is one value, at most 255 bytes
 _WRITE_OVERHEAD = len(build_cmd(0, 'storage.write', b''))
 _MAX_WRITE_REQUEST = _WRITE_OVERHEAD + 0xff
+
+# Minor version of bitcraze.storage from which the store takes a script in
+# several requests (write_begin, write_chunk, write_commit, write_abort),
+# reads it back in pages (storage.read with a first step index), and gives
+# storage.max_steps
+_STREAM_MINOR = 2
+
+# Bytes of a storage.write_chunk request around its steps: 24 around the
+# argument, then the session token (u8) and the offset (u16). With 256-byte
+# messages a chunk carries at most 229 bytes of steps.
+_CHUNK_HEAD = struct.Struct('<BH')
+_CHUNK_REQUEST_OVERHEAD = len(build_cmd(0, 'storage.write_chunk', b''))
+_CHUNK_OVERHEAD = _CHUNK_REQUEST_OVERHEAD + _CHUNK_HEAD.size
+_MAX_CHUNK_REQUEST = _CHUNK_REQUEST_OVERHEAD + 0xff
+
+# Timeout of the write_abort sent after a failed streamed write, in seconds.
+# It is best effort: the store also ends an idle session by itself.
+_ABORT_TIMEOUT = 1.0
+
+# Interval between two sends of a write that the store answers BUSY, in
+# seconds. From bitcraze.storage 0.2, the store answers BUSY to a
+# write_begin while another client's write session is open, and to a write
+# or delete of the script being written. A session ends at its commit or
+# abort, or after 10 s without a request (a firmware Kconfig option), so a
+# write waits at most that long behind a client that went away.
+_BUSY_RETRY_INTERVAL = 0.1
 
 
 class ScriptNotFoundError(ApiserviceError):
@@ -167,6 +205,8 @@ class SettingStoreUnknownError(ApiserviceError):
 # them stable, so they can be matched on.
 _TARGET_NOT_ONLINE = 'target not online'
 _STORAGE_FULL = 'storage full'
+_NO_WRITE_SESSION = 'no write session'
+_NO_ROOM = 'not enough room in persistent storage'
 
 
 class TargetOfflineError(EndpointError):
@@ -196,13 +236,81 @@ class StoreFullError(EndpointError):
     """
 
 
+class PersistentStorageFullError(StoreFullError):
+    """The store refused to write a script: the persistent storage has no room for it.
+
+    The store keeps its scripts in the persistent storage of the Crazyflie
+    (its EEPROM), shared with persistent parameters and Lighthouse data. The
+    store budget (Storage.free()) does not see these, and a write needs room
+    for the old and the new script together until it replaces the old one,
+    so this can happen while free() still shows room. Nothing was written:
+    the old script, if any, is kept. A StoreFullError, with code
+    COMMAND_REJECTED and detail 'not enough room in persistent storage'.
+    """
+
+
+class WriteSessionLostError(EndpointError):
+    """The store ended a write session before its commit (detail 'no write session').
+
+    From bitcraze.storage 0.2, a script too large for one storage.write is
+    written in a session of several requests. The store ends the session
+    when it gets no request of it for a while (10 s by default, a firmware
+    Kconfig option), when its storage is reformatted, or when the Crazyflie
+    restarts, for example an STM32 reset while the radio link stays up.
+    Nothing of the session was written: the store holds what it held before,
+    unless a reformat cleared it. Committing again writes the whole script.
+    code (COMMAND_REJECTED) and detail are those of the EndpointError the
+    store answered.
+    """
+
+
+class WriteInterruptedError(ApiserviceError):
+    """A write session timed out or lost its link before its commit was sent.
+
+    From bitcraze.storage 0.2, a script too large for one storage.write is
+    written in a session of several requests, and only the last one, the
+    commit, replaces the stored script. When a request before it times out,
+    or the link drops, the commit is never sent, so nothing was written: the
+    old script, if any, is kept, and the session is dropped (by write_abort,
+    or by the store after 10 s idle). The ApiserviceTimeoutError or
+    ApiserviceDisconnectedError is in __cause__. A timeout on the commit
+    itself raises ApiserviceTimeoutError instead: its outcome is unknown.
+    """
+
+
 class _Limits(NamedTuple):
     """Size limits of the store, read once per connection.
 
-    max_write is the largest storage.write request.
+    max_write is the largest storage.write request. With bitcraze.storage
+    0.2, max_steps is the most steps of one script and max_chunk the largest
+    storage.write_chunk request; both are None with 0.1, which takes a script
+    in one storage.write only. version is the (major, minor) of the store
+    they were read from.
     """
     max_script: int
     max_write: int
+    max_steps: Union[int, None]
+    max_chunk: Union[int, None]
+    version: tuple
+
+    @property
+    def streamed(self):
+        """True when the store takes a script in several requests"""
+        return self.max_chunk is not None
+
+
+def _chunks(steps, room):
+    """(offset, bytes) chunks of steps, cut on step boundaries, each filled up to room bytes"""
+    offset = 0
+    while offset < len(steps):
+        end = offset
+        while end < len(steps) and end + 1 + steps[end] - offset <= room:
+            end += 1 + steps[end]
+        if end == offset:
+            raise MessageTooLargeError('Step at byte {} is {} bytes, a storage.write_chunk carries at most {}'.format(
+                offset, 1 + steps[offset], room))
+        yield offset, steps[offset:end]
+        offset = end
 
 
 def _script_label(target, name):
@@ -392,11 +500,18 @@ class StoredScript:
     byte order of their names, the default script first.
 
     The first recorded step reads the size limits, once: the target
-    endpoint's max_request (GET_STATUS), storage.max_script from cf:stm32,
-    and the largest storage.write request, from the bridge's max_message
-    and cf:stm32's max_request. That request holds the script ID too, so a
-    long name leaves less room for steps. A step that does not fit raises
-    MessageTooLargeError and is not recorded.
+    endpoint's max_request (GET_STATUS), storage.max_script from cf:stm32
+    (and storage.max_steps from bitcraze.storage 0.2), and the largest
+    request to cf:stm32, from the bridge's max_message and cf:stm32's
+    max_request. A step that does not fit raises MessageTooLargeError and is
+    not recorded.
+
+    With bitcraze.storage 0.2, a script can take up to storage.max_script
+    bytes of steps (1 KB by default) and storage.max_steps steps (40 by
+    default); one step must fit a storage.write_chunk request (at most 229
+    bytes with 256-byte messages). With 0.1, the whole script must fit one
+    storage.write request, which holds the script ID too, so a long name
+    leaves less room for steps.
 
     Secret values are never shown: not in str() or repr() of the steps, nor
     in the errors of set() and cmd(). After a successful commit of a script
@@ -447,16 +562,31 @@ class StoredScript:
         self._record(build_cmd, path, arg, arg_type, secret)
 
     def commit(self, timeout=None):
-        """Write the script to the store (storage.write), replacing it.
+        """Write the script to the store, replacing it.
+
+        A script that fits one storage.write request is written with it. A
+        larger one (bitcraze.storage 0.2) is written in a session of several
+        requests, and replaces the old script only at its last request, the
+        commit, so the old script stays stored and replayed until then. A
+        session that fails is aborted. It raises WriteSessionLostError when
+        the store ended it, and WriteInterruptedError when a request before
+        the commit timed out or the link dropped: nothing was written then.
+        Sessions of one Storage take turns, and while another client writes
+        a large script, the store answers busy: the write is sent again until
+        the timeout, then raises ApiserviceBusyError.
 
         With steps, raises TargetOfflineError unless the target endpoint is
         online: known to the Crazyflie and ready, such as a deck that is
         attached and up, and StoreFullError when the store has no room for
-        it. Nothing is written then. Committing no steps deletes the script,
-        whether or not the target is online. After a timeout or a dropped
-        link, whether the script was written is unknown: the store may still
-        serve the request, so check with Storage.read(). timeout defaults to
-        DEFAULT_STORE_TIMEOUT.
+        it (PersistentStorageFullError when the persistent storage has
+        none). Nothing is written then: a write that fails keeps the old
+        script (with bitcraze.storage 0.1 firmware, a failed replace by a
+        script of another size can lose it). Committing no steps deletes the
+        script, whether or not the target is online. After a timeout or a
+        dropped link on the request that writes the script, whether it was
+        written is unknown: the store may still serve the request, so check
+        with Storage.read(). timeout defaults to DEFAULT_STORE_TIMEOUT, and
+        covers all the requests of the commit, retries included.
         """
         self._check_usable()
         self._storage._write(self.target, self._script_id, b''.join(self._encoded), timeout)
@@ -528,11 +658,17 @@ class StoredScript:
         encoded = encode_step(request)
         size = self._size + len(encoded)
         limits = self._storage._limits()
+        if limits.streamed and _CHUNK_OVERHEAD + len(encoded) > limits.max_chunk:
+            raise MessageTooLargeError('Step {} ({}) is {} bytes, the store takes steps of at most {}'.format(
+                len(self._steps), label, len(encoded), limits.max_chunk - _CHUNK_OVERHEAD))
         if size > limits.max_script:
             raise MessageTooLargeError('Step {} ({}) makes the script {} bytes, the store takes at most {}'.format(
                 len(self._steps), label, size, limits.max_script))
+        if limits.max_steps is not None and len(self._steps) + 1 > limits.max_steps:
+            raise MessageTooLargeError('Step {} ({}) makes the script {} steps, the store takes at most {}'.format(
+                len(self._steps), label, len(self._steps) + 1, limits.max_steps))
         write = _WRITE_OVERHEAD + len(self._script_id) + size
-        if write > limits.max_write:
+        if not limits.streamed and write > limits.max_write:
             raise MessageTooLargeError(
                 'Step {} ({}) makes the storage.write request {} bytes, at most {}; the script ID (target and '
                 'name) takes {} of them, so a shorter name leaves more room'.format(
@@ -567,17 +703,22 @@ class Storage:
 
     def __init__(self, apiservice):
         self._apiservice = apiservice
-        # Session whose meta.schema_modules was checked, and its version
-        self._checked_session = None
+        # (session, version): the session whose meta.schema_modules was
+        # checked, and the (major, minor) it serves. One tuple, read once by
+        # each call, since a disconnect clears it from the link thread.
+        self._checked = None
         self.version = None
         # (session, _Limits), read once per connection
         self._limits_cache = None
+        # Held from write_begin to the commit or abort: write sessions of
+        # this Storage take turns rather than get busy answers
+        self._session_lock = threading.Lock()
         apiservice._cf.disconnected.add_callback(self._disconnected)
         apiservice._cf.connection_lost.add_callback(self._disconnected)
 
     def _disconnected(self, *args):
         # The next connection reads the version and the limits again
-        self._checked_session = None
+        self._checked = None
         self.version = None
         self._limits_cache = None
 
@@ -608,13 +749,25 @@ class Storage:
         """The steps of a script, as a list of Step. Empty for an unknown script.
 
         Secret values come back as None. The CRC of the answer is checked
-        against the steps (UnexpectedResponseError on mismatch).
+        against the steps (UnexpectedResponseError on mismatch). With
+        bitcraze.storage 0.2 the script is read in pages of whole steps, each
+        answer with the CRC of the whole script: when the script is rewritten
+        between two pages, it is read again once.
         """
+        script_id = self._script_id(target, name)
         deadline = self._deadline(timeout)
-        data = self._cmd_bytes(self._store(deadline), 'storage.read', deadline, self._script_id(target, name))
-        crc, steps = decode_read(data)
-        self._check_read_crc(crc, data[4:])
-        return steps
+        store, version = self._store_version(deadline)
+        if version[1] < _STREAM_MINOR:
+            data = self._cmd_bytes(store, 'storage.read', deadline, script_id)
+            crc, steps = decode_read(data)
+            self._check_read_crc(crc, data[4:])
+            return steps
+        for _ in range(2):
+            steps = self._read_pages(store, deadline, script_id)
+            if steps is not None:
+                return steps
+        raise UnexpectedResponseError('{} changed while it was being read, twice'.format(
+            _script_label(_target_path(target, allow_path=True), name)))
 
     def delete(self, target, name='', timeout=None):
         """Delete a script. Deleting a script that does not exist is not an error.
@@ -708,6 +861,14 @@ class Storage:
         storage full refusal, while scripts() and read() give their masked
         size: so free() reveals the total length of a script's secret values,
         though not their content. This is a known limitation.
+
+        The budget counts the scripts only. Their persistent storage is
+        shared with persistent parameters and Lighthouse data, and a write
+        needs room there for the old and the new script together until it
+        replaces the old one: a write can therefore raise
+        PersistentStorageFullError while free() still shows room. With
+        bitcraze.storage 0.2, a script being written in a session counts with
+        its new size from the start of the session.
         """
         deadline = self._deadline(timeout)
         return self._get_int(self._store(deadline), 'storage.free', deadline)
@@ -763,19 +924,22 @@ class Storage:
     def _limits(self, timeout=None):
         """The _Limits of the store, read once per connection"""
         deadline = self._deadline(timeout)
-        return self._store_limits(self._store(deadline), deadline)
+        return self._store_limits(*self._store_version(deadline), deadline)
 
-    def _store_limits(self, store, deadline):
+    def _store_limits(self, store, version, deadline):
         cached = self._limits_cache
         if cached is not None and cached[0] is store._session:
             return cached[1]
+        streams = version[1] >= _STREAM_MINOR
         max_script = self._get_int(store, 'storage.max_script', deadline)
+        max_steps = self._get_int(store, 'storage.max_steps', deadline) if streams else None
         max_request = self._apiservice.info(self._remaining(deadline)).max_message
         store_max_request = store.status(self._remaining(deadline)).max_request
         # 0 means the endpoint did not say
         if store_max_request:
             max_request = min(max_request, store_max_request)
-        limits = _Limits(max_script, min(_MAX_WRITE_REQUEST, max_request))
+        max_chunk = min(_MAX_CHUNK_REQUEST, max_request) if streams else None
+        limits = _Limits(max_script, min(_MAX_WRITE_REQUEST, max_request), max_steps, max_chunk, version)
         self._limits_cache = (store._session, limits)
         return limits
 
@@ -811,11 +975,17 @@ class Storage:
 
     def _store(self, deadline):
         """The cf:stm32 endpoint, its schema checked once per connection"""
+        return self._store_version(deadline)[0]
+
+    def _store_version(self, deadline):
+        """(cf:stm32 endpoint, (major, minor) of bitcraze.storage it serves), checked once per connection"""
         store = self._apiservice.endpoint(STORE_ENDPOINT, self._remaining(deadline))
-        if self._checked_session is not store._session:
-            self.version = self._check_version(store, deadline)
-            self._checked_session = store._session
-        return store
+        checked = self._checked
+        if checked is None or checked[0] is not store._session:
+            checked = (store._session, self._check_version(store, deadline))
+            self._checked = checked
+            self.version = checked[1]
+        return store, checked[1]
 
     def _get_int(self, store, path, deadline):
         value = store.get(path, self._remaining(deadline))
@@ -841,17 +1011,132 @@ class Storage:
             raise UnexpectedResponseError('storage.read CRC 0x{:08x} does not match its steps (0x{:08x})'.format(
                 crc, zlib.crc32(steps)))
 
+    def _read_pages(self, store, deadline, script_id):
+        """The steps of a script, read in pages by step index; None when its CRC changed between two pages"""
+        crc = None
+        data = b''
+        steps = []
+        while True:
+            if len(steps) > 0xff:
+                raise UnexpectedResponseError('storage.read gave more than 255 steps')
+            page = self._cmd_bytes(store, 'storage.read', deadline, script_id + bytes((len(steps),)))
+            page_crc, page_steps = decode_read(page)
+            if crc is None:
+                crc = page_crc
+            elif page_crc != crc:
+                return None
+            if not page_steps:
+                break
+            data += page[4:]
+            steps.extend(page_steps)
+        self._check_read_crc(crc, data)
+        return steps
+
     def _write(self, target, script_id, steps, timeout):
         deadline = self._deadline(timeout)
-        store = self._store(deadline)
+        store, version = self._store_version(deadline)
         try:
-            self._cmd_ok(store, 'storage.write', deadline, script_id + steps)
+            limits = self._store_limits(store, version, deadline) if steps else None
+            if limits is not None and _WRITE_OVERHEAD + len(script_id) + len(steps) > limits.max_write:
+                self._check_session_fits(target, script_id, steps, limits)
+                self._write_session(store, deadline, script_id, steps, limits)
+            else:
+                self._until_not_busy(deadline, lambda: self._cmd_ok(store, 'storage.write', deadline,
+                                                                    script_id + steps))
         except EndpointError as e:
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_NOT_ONLINE:
                 raise TargetOfflineError(e.code, e.detail, target) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _STORAGE_FULL:
                 raise StoreFullError(e.code, e.detail) from None
+            if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _NO_ROOM:
+                raise PersistentStorageFullError(e.code, e.detail) from None
+            if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _NO_WRITE_SESSION:
+                raise WriteSessionLostError(e.code, e.detail) from None
             raise
+
+    def _check_session_fits(self, target, script_id, steps, limits):
+        """Check, before a session opens, a script too large for one storage.write against the limits.
+
+        The steps were checked when recorded, but maybe against the limits of
+        an earlier connection.
+        """
+        label = _script_label(target, decode_script_id(script_id)[1])
+        if not limits.streamed:
+            raise MessageTooLargeError(
+                'The storage.write request of {} is {} bytes, at most {}: {} serves {} {}.{}, which takes a script '
+                'in one request'.format(label, _WRITE_OVERHEAD + len(script_id) + len(steps), limits.max_write,
+                                        STORE_ENDPOINT, STORE_CONTRACT, *limits.version))
+        if len(steps) > limits.max_script:
+            raise MessageTooLargeError('{} is {} bytes, the store takes at most {}'.format(
+                label, len(steps), limits.max_script))
+        lengths = []
+        offset = 0
+        while offset < len(steps):
+            lengths.append(1 + steps[offset])
+            offset += lengths[-1]
+        if len(lengths) > limits.max_steps:
+            raise MessageTooLargeError('{} has {} steps, the store takes at most {}'.format(
+                label, len(lengths), limits.max_steps))
+        room = limits.max_chunk - _CHUNK_OVERHEAD
+        for index, length in enumerate(lengths):
+            if length > room:
+                raise MessageTooLargeError('Step {} of {} is {} bytes, the store takes steps of at most {}'.format(
+                    index, label, length, room))
+
+    def _until_not_busy(self, deadline, call):
+        """call(), sent again while the store answers BUSY, until the deadline"""
+        while True:
+            try:
+                return call()
+            except EndpointError as e:
+                if e.code != ApiserviceErrorCode.BUSY:
+                    raise
+                if self._remaining(deadline) <= _BUSY_RETRY_INTERVAL:
+                    raise ApiserviceBusyError('{} was still busy with another write at the timeout ({}); nothing '
+                                              'was written'.format(STORE_ENDPOINT, e)) from None
+            time.sleep(_BUSY_RETRY_INTERVAL)
+
+    def _write_session(self, store, deadline, script_id, steps, limits):
+        """Write steps in a session: write_begin, chunks of whole steps, write_commit"""
+        if not self._session_lock.acquire(timeout=self._remaining(deadline)):
+            raise ApiserviceBusyError('Another write session of this client was still open at the timeout; nothing '
+                                      'was written')
+        try:
+            token = None
+            commit_sent = False
+            try:
+                token = self._until_not_busy(deadline, lambda: store.cmd(
+                    'storage.write_begin', script_id + struct.pack('<H', len(steps)), None,
+                    self._remaining(deadline)))
+                if isinstance(token, bool) or not isinstance(token, int) or not 0 < token <= 0xff:
+                    bad, token = token, None
+                    raise UnexpectedResponseError(
+                        'storage.write_begin answered {!r}, expected a session token'.format(bad))
+                for offset, chunk in _chunks(steps, limits.max_chunk - _CHUNK_OVERHEAD):
+                    self._cmd_ok(store, 'storage.write_chunk', deadline, _CHUNK_HEAD.pack(token, offset) + chunk)
+                commit_sent = True
+                self._cmd_ok(store, 'storage.write_commit', deadline, struct.pack('<BI', token, zlib.crc32(steps)))
+            except BaseException as e:
+                if token is not None:
+                    self._abort(store, token)
+                if not commit_sent and isinstance(e, (ApiserviceTimeoutError, ApiserviceDisconnectedError)):
+                    raise WriteInterruptedError(
+                        'The write session timed out or lost its link before its commit: nothing was written, the '
+                        'old script is kept ({})'.format(e)) from e
+                raise
+        finally:
+            self._session_lock.release()
+
+    @staticmethod
+    def _abort(store, token):
+        # Best effort: the store already ended the session if it answered an
+        # error, and ends it by itself once it is idle for long enough. After
+        # a commit that timed out, the abort is served after it, and is then
+        # for a session that is no longer open: the store ignores it.
+        try:
+            store.cmd('storage.write_abort', token, ValueType.U8, _ABORT_TIMEOUT)
+        except ApiserviceError:
+            pass
 
     def _run(self, store, deadline, arg):
         return _results(decode_results(self._cmd_bytes(store, 'storage.run', deadline, arg)))

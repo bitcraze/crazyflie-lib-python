@@ -196,6 +196,15 @@ class StoreFullError(EndpointError):
     """
 
 
+class _Limits(NamedTuple):
+    """Size limits of the store, read once per connection.
+
+    max_write is the largest storage.write request.
+    """
+    max_script: int
+    max_write: int
+
+
 def _script_label(target, name):
     return '{}/{}'.format(target, name) if name else '{} (default)'.format(target)
 
@@ -518,16 +527,16 @@ class StoredScript:
 
         encoded = encode_step(request)
         size = self._size + len(encoded)
-        max_script, max_write = self._storage._limits()
-        if size > max_script:
+        limits = self._storage._limits()
+        if size > limits.max_script:
             raise MessageTooLargeError('Step {} ({}) makes the script {} bytes, the store takes at most {}'.format(
-                len(self._steps), label, size, max_script))
+                len(self._steps), label, size, limits.max_script))
         write = _WRITE_OVERHEAD + len(self._script_id) + size
-        if write > max_write:
+        if write > limits.max_write:
             raise MessageTooLargeError(
                 'Step {} ({}) makes the storage.write request {} bytes, at most {}; the script ID (target and '
                 'name) takes {} of them, so a shorter name leaves more room'.format(
-                    len(self._steps), label, write, max_write, len(self._script_id)))
+                    len(self._steps), label, write, limits.max_write, len(self._script_id)))
 
         self._encoded.append(encoded)
         self._steps.append(step)
@@ -561,7 +570,7 @@ class Storage:
         # Session whose meta.schema_modules was checked, and its version
         self._checked_session = None
         self.version = None
-        # (session, max_script, max_write), read once per connection
+        # (session, _Limits), read once per connection
         self._limits_cache = None
         apiservice._cf.disconnected.add_callback(self._disconnected)
         apiservice._cf.connection_lost.add_callback(self._disconnected)
@@ -604,10 +613,7 @@ class Storage:
         deadline = self._deadline(timeout)
         data = self._cmd_bytes(self._store(deadline), 'storage.read', deadline, self._script_id(target, name))
         crc, steps = decode_read(data)
-        # The store computes the CRC over the steps as it returns them, masked
-        if zlib.crc32(data[4:]) != crc:
-            raise UnexpectedResponseError('storage.read CRC 0x{:08x} does not match its steps (0x{:08x})'.format(
-                crc, zlib.crc32(data[4:])))
+        self._check_read_crc(crc, data[4:])
         return steps
 
     def delete(self, target, name='', timeout=None):
@@ -711,7 +717,7 @@ class Storage:
 
         Read once per connection.
         """
-        return self._limits(timeout)[0]
+        return self._limits(timeout).max_script
 
     # Single settings, for ApiserviceEndpoint.set(..., stored=True) and unstore()
 
@@ -755,20 +761,23 @@ class Storage:
         return major, minor
 
     def _limits(self, timeout=None):
-        """(max_script, largest storage.write request), read once per connection"""
+        """The _Limits of the store, read once per connection"""
         deadline = self._deadline(timeout)
-        store = self._store(deadline)
+        return self._store_limits(self._store(deadline), deadline)
+
+    def _store_limits(self, store, deadline):
         cached = self._limits_cache
         if cached is not None and cached[0] is store._session:
-            return cached[1:]
+            return cached[1]
         max_script = self._get_int(store, 'storage.max_script', deadline)
-        max_write = min(_MAX_WRITE_REQUEST, self._apiservice.info(self._remaining(deadline)).max_message)
-        max_request = store.status(self._remaining(deadline)).max_request
+        max_request = self._apiservice.info(self._remaining(deadline)).max_message
+        store_max_request = store.status(self._remaining(deadline)).max_request
         # 0 means the endpoint did not say
-        if max_request:
-            max_write = min(max_write, max_request)
-        self._limits_cache = (store._session, max_script, max_write)
-        return max_script, max_write
+        if store_max_request:
+            max_request = min(max_request, store_max_request)
+        limits = _Limits(max_script, min(_MAX_WRITE_REQUEST, max_request))
+        self._limits_cache = (store._session, limits)
+        return limits
 
     @staticmethod
     def _script_id(target, name):
@@ -820,19 +829,29 @@ class Storage:
             raise UnexpectedResponseError('{} answered {!r}, expected bytes'.format(path, value))
         return value
 
+    def _cmd_ok(self, store, path, deadline, arg):
+        result = store.cmd(path, arg, None, self._remaining(deadline))
+        if result is not None:
+            raise UnexpectedResponseError('{} answered {!r}, expected OK'.format(path, result))
+
+    @staticmethod
+    def _check_read_crc(crc, steps):
+        # The store computes the CRC over the steps as it returns them, masked
+        if zlib.crc32(steps) != crc:
+            raise UnexpectedResponseError('storage.read CRC 0x{:08x} does not match its steps (0x{:08x})'.format(
+                crc, zlib.crc32(steps)))
+
     def _write(self, target, script_id, steps, timeout):
         deadline = self._deadline(timeout)
         store = self._store(deadline)
         try:
-            result = store.cmd('storage.write', script_id + steps, None, self._remaining(deadline))
+            self._cmd_ok(store, 'storage.write', deadline, script_id + steps)
         except EndpointError as e:
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_NOT_ONLINE:
                 raise TargetOfflineError(e.code, e.detail, target) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _STORAGE_FULL:
                 raise StoreFullError(e.code, e.detail) from None
             raise
-        if result is not None:
-            raise UnexpectedResponseError('storage.write answered {!r}, expected OK'.format(result))
 
     def _run(self, store, deadline, arg):
         return _results(decode_results(self._cmd_bytes(store, 'storage.run', deadline, arg)))

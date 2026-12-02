@@ -703,7 +703,7 @@ class Bootloader:
                 while not deck.is_bootloader_active:
                     if time.time() > timeout_time:
                         raise RuntimeError(f'Deck {deck.name} did not enter bootloader mode')
-                    print(f'Error: Deck {deck.name} bootloader not active yet...')
+                    print(f'Deck {deck.name} bootloader not active yet. Retrying...')
                     time.sleep(0.5)
                     deck = mgr.query_decks()[deck_index]
 

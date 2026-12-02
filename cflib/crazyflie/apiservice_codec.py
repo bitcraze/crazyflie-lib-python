@@ -31,6 +31,7 @@ It contains:
 * builders for GET, SET and CMD requests and a parser for responses,
 * a decoder for NOTIFY messages,
 * the fragmenter and reassembler used on the tunnel channel (channel 2),
+* the meta.schema_module entry decoder and the contract match rule,
 * the encodings of API storage (bitcraze.storage): script IDs, steps, and the
   answers of storage.list, storage.read, storage.run and storage.results.
 """
@@ -47,10 +48,11 @@ __all__ = ['ValueType', 'TypedValue', 'UnknownValue', 'MessageKind',
            'MalformedValueError', 'NO_ARG', 'encode_value', 'decode_value',
            'encode_path', 'build_get', 'build_set', 'build_cmd',
            'parse_response', 'decode_notify', 'fragment', 'Reassembler',
-           'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
+           'SchemaModule', 'ContractSpec', 'parse_contract_spec', 'decode_schema_module',
+           'SCHEMA_MODULE_TRUSTED_WRITE', 'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
            'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_SCRIPT_NAME',
            'check_script_name', 'check_step_path', 'ContractTarget', 'script_id_of',
-           'encode_script_id', 'decode_script_id', 'decode_schema_modules', 'encode_step', 'decode_step',
+           'encode_script_id', 'decode_script_id', 'encode_step', 'decode_step',
            'decode_steps',
            'encode_script', 'decode_script_list', 'decode_read', 'decode_results']
 
@@ -111,6 +113,9 @@ class ApiserviceErrorCode(IntEnum):
     COMMAND_REJECTED = 0x07
     BUSY = 0x08
     INTERNAL_ERROR = 0x09
+    # Produced by the Crazyflie, never by the endpoint: a SET or CMD under a
+    # trusted-write contract came over an untrusted link (the radio)
+    ACCESS_DENIED = 0x0a
 
 
 class UnknownValue(NamedTuple):
@@ -649,27 +654,113 @@ def decode_script_id(buf, offset=0):
     return target, name, end
 
 
-def decode_schema_modules(buf):
-    """Decode a meta.schema_modules value.
+_SEGMENT = r'[A-Za-z0-9][A-Za-z0-9_]*'
+_SEGMENT_RE = re.compile(_SEGMENT)
+_DOTTED_RE = re.compile(r'{0}(\.{0})*'.format(_SEGMENT))
+_CONTRACT_SPEC_RE = re.compile(r'({0}(?:\.{0})*)@(\d+)(?:\.(\d+))?'.format(_SEGMENT))
 
-    Returns a list of (namespace, contract_id, major, minor): count, then
-    [ns_len, ns, id_len, id, major, minor] per module.
+# Flag of a Schema Module: SET and CMD requests under its namespace are only
+# served over a trusted link (USB). The other bits are reserved.
+SCHEMA_MODULE_TRUSTED_WRITE = 0x01
+
+
+class ContractSpec(NamedTuple):
+    """A contract a client asks for: an ID and the lowest version it needs"""
+    contract_id: str
+    major: int
+    minor: int
+
+    def __str__(self):
+        return '{}@{}.{}'.format(self.contract_id, self.major, self.minor)
+
+
+class SchemaModule(NamedTuple):
+    """One entry of meta.schema_module: a contract mounted at a namespace.
+
+    flags holds the bits as the endpoint sent them, unknown ones included.
     """
-    buf = bytes(buf)
-    if not buf:
-        raise MalformedValueError('meta.schema_modules is empty')
-    modules = []
-    offset = 1
-    for _ in range(buf[0]):
-        namespace, offset = _decode_path(buf, offset)
-        contract_id, offset = _decode_path(buf, offset)
-        if offset + 2 > len(buf):
-            raise MalformedValueError('Schema module {} ends before its version'.format(contract_id))
-        modules.append((namespace, contract_id, buf[offset], buf[offset + 1]))
-        offset += 2
-    if offset != len(buf):
-        raise MalformedValueError('{} bytes after the schema modules'.format(len(buf) - offset))
-    return modules
+    namespace: str
+    contract_id: str
+    major: int
+    minor: int
+    flags: int = 0
+
+    def __str__(self):
+        return '{}@{}.{} at {}{}'.format(self.contract_id, self.major, self.minor, self.namespace,
+                                         ' (trusted-write)' if self.trusted_write else '')
+
+    @property
+    def trusted_write(self):
+        """True when SET and CMD under the namespace need a trusted link (USB)"""
+        return bool(self.flags & SCHEMA_MODULE_TRUSTED_WRITE)
+
+    def satisfies(self, spec):
+        """True when this module serves the contract spec asks for.
+
+        Same ID and same major, and a minor at least the requested one. A
+        major 0 contract matches only its exact minor, as semver treats 0.x.
+        """
+        if self.contract_id != spec.contract_id or self.major != spec.major:
+            return False
+        if self.major == 0:
+            return self.minor == spec.minor
+        return self.minor >= spec.minor
+
+
+def parse_contract_spec(spec):
+    """Parse 'id@major.minor', or 'id@major' for minor 0, into a ContractSpec.
+
+    A ContractSpec is returned as is. Raises ValueError for anything else.
+    """
+    if isinstance(spec, ContractSpec):
+        return spec
+    if not isinstance(spec, str):
+        raise TypeError('A contract is a str such as \'bitcraze.wifi@1.0\'')
+    match = _CONTRACT_SPEC_RE.fullmatch(spec)
+    if match is None:
+        raise ValueError('{!r} is not a contract such as \'bitcraze.wifi@1.0\''.format(spec))
+    major = int(match.group(2))
+    minor = int(match.group(3) or 0)
+    if major > 0xff or minor > 0xff:
+        raise ValueError('Contract versions are 0..255: {!r}'.format(spec))
+    return ContractSpec(match.group(1), major, minor)
+
+
+def _decode_entry_string(data, offset, what, pattern):
+    if offset >= len(data):
+        raise MalformedValueError('Schema module entry ends before its {} length'.format(what))
+    length = data[offset]
+    start = offset + 1
+    end = start + length
+    if length == 0:
+        raise MalformedValueError('Schema module {} is empty'.format(what))
+    if end > len(data):
+        raise MalformedValueError('Schema module {} extends past the entry'.format(what))
+    raw = bytes(data[start:end])
+    try:
+        text = raw.decode('ascii')
+    except UnicodeDecodeError:
+        raise MalformedValueError('Schema module {} is not ASCII: {!r}'.format(what, raw)) from None
+    if pattern.fullmatch(text) is None:
+        raise MalformedValueError('Schema module {} {!r} has invalid syntax'.format(what, text))
+    return text, end
+
+
+def decode_schema_module(data):
+    """Decode the bytes value of CMD meta.schema_module into a SchemaModule.
+
+    namespace_len, namespace, contract_id_len, contract_id, major:u8, minor:u8,
+    flags:u8. Raises MalformedValueError when the entry breaks the API Service
+    rules, trailing bytes included.
+    """
+    data = bytes(data)
+    namespace, offset = _decode_entry_string(data, 0, 'namespace', _SEGMENT_RE)
+    contract_id, offset = _decode_entry_string(data, offset, 'contract ID', _DOTTED_RE)
+    if offset + 3 > len(data):
+        raise MalformedValueError('Schema module {} ends before its version and flags'.format(contract_id))
+    if offset + 3 != len(data):
+        raise MalformedValueError('{} bytes after the schema module entry'.format(len(data) - offset - 3))
+    return SchemaModule(namespace, contract_id, data[offset], data[offset + 1], data[offset + 2])
 
 
 def encode_step(request):

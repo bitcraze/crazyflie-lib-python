@@ -70,10 +70,10 @@ from .apiservice_codec import build_cmd
 from .apiservice_codec import build_set
 from .apiservice_codec import check_script_name
 from .apiservice_codec import check_step_path
+from .apiservice_codec import ContractSpec
 from .apiservice_codec import ContractTarget
 from .apiservice_codec import decode_read
 from .apiservice_codec import decode_results
-from .apiservice_codec import decode_schema_modules
 from .apiservice_codec import decode_script_id
 from .apiservice_codec import decode_script_list
 from .apiservice_codec import decode_step
@@ -91,16 +91,19 @@ __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'Con
            'StepResult', 'ScriptResults', 'RunResults', 'ScriptNotFoundError', 'TargetOfflineError',
            'StoreFullError', 'StoreVersionError', 'SettingNotStoredError', 'SettingStoreUnknownError',
            'PersistentStorageFullError', 'WriteSessionLostError', 'WriteInterruptedError',
-           'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'DEFAULT_STORE_TIMEOUT',
+           'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'STORE_VERSIONS',
+           'DEFAULT_STORE_TIMEOUT',
            'DEFAULT_RUN_TIMEOUT', 'NO_ENDPOINT']
 
 # The endpoint that serves the store, the contract and the namespace it is
-# served under, and the major version of it that this library speaks. A newer
-# minor version is accepted.
+# served under, the major version of it that this library speaks, and the
+# versions it speaks, newest first. A major 0 contract matches only its exact
+# minor (see SchemaModule.satisfies()), so a newer minor needs a newer cflib.
 STORE_ENDPOINT = STORE_ENDPOINT_PATH
 STORE_CONTRACT = 'bitcraze.storage'
 STORE_NAMESPACE = 'storage'
 STORE_MAJOR = 0
+STORE_VERSIONS = ((STORE_MAJOR, 2), (STORE_MAJOR, 1))
 
 # The timeouts below cover the typical case, not the worst one: a client
 # timeout loses nothing, since the request is still served by the Crazyflie
@@ -687,9 +690,9 @@ class Storage:
     cf.apiservice exceptions: an ERROR answer from the store is an
     EndpointError, for example COMMAND_REJECTED 'storage full'. Without a
     cf:stm32 endpoint, UnknownEndpointError is raised. The first request of a
-    connection reads meta.schema_modules, and raises StoreVersionError unless
-    cf:stm32 serves bitcraze.storage major version 0. version is then the
-    (major, minor) it serves.
+    connection reads the Schema Modules of cf:stm32, and raises
+    StoreVersionError unless it serves bitcraze.storage in one of
+    STORE_VERSIONS. version is then the (major, minor) it serves.
 
     timeout=None means DEFAULT_STORE_TIMEOUT, DEFAULT_RUN_TIMEOUT for runs:
     the store serves one request at a time, so requests can wait behind a
@@ -703,7 +706,7 @@ class Storage:
 
     def __init__(self, apiservice):
         self._apiservice = apiservice
-        # (session, version): the session whose meta.schema_modules was
+        # (session, version): the session whose Schema Modules were
         # checked, and the (major, minor) it serves. One tuple, read once by
         # each call, since a disconnect clears it from the link thread.
         self._checked = None
@@ -907,19 +910,19 @@ class Storage:
     # Helpers
 
     def _check_version(self, store, deadline):
-        modules = decode_schema_modules(store.get('meta.schema_modules', self._remaining(deadline)))
-        found = [(namespace, major, minor) for namespace, contract_id, major, minor in modules
-                 if contract_id == STORE_CONTRACT]
+        found = [module for module in store.schema_modules(self._remaining(deadline))
+                 if module.contract_id == STORE_CONTRACT]
         if not found:
             raise StoreVersionError('{} does not serve {}'.format(STORE_ENDPOINT, STORE_CONTRACT))
-        namespace, major, minor = found[0]
-        if namespace != STORE_NAMESPACE:
+        module = found[0]
+        if module.namespace != STORE_NAMESPACE:
             raise StoreVersionError('{} serves {} under {!r}, this library expects {!r}: update cflib'.format(
-                STORE_ENDPOINT, STORE_CONTRACT, namespace, STORE_NAMESPACE))
-        if major != STORE_MAJOR:
-            raise StoreVersionError('{} serves {} {}.{}, this library speaks major version {}: update cflib'.format(
-                STORE_ENDPOINT, STORE_CONTRACT, major, minor, STORE_MAJOR))
-        return major, minor
+                STORE_ENDPOINT, STORE_CONTRACT, module.namespace, STORE_NAMESPACE))
+        if not any(module.satisfies(ContractSpec(STORE_CONTRACT, major, minor)) for major, minor in STORE_VERSIONS):
+            raise StoreVersionError('{} serves {} {}.{}, this library speaks {}: update cflib'.format(
+                STORE_ENDPOINT, STORE_CONTRACT, module.major, module.minor,
+                ' and '.join('{}.{}'.format(*version) for version in STORE_VERSIONS)))
+        return module.major, module.minor
 
     def _limits(self, timeout=None):
         """The _Limits of the store, read once per connection"""

@@ -39,6 +39,19 @@ non-blocking primitive for code that runs in callbacks.
 An endpoint can also report changes of its values. Callbacks are registered on
 ApiserviceEndpoint.notified and ApiserviceEndpoint.notify_lost, and the Crazyflie
 forwards the changes once set_notify(True) is called on the connection.
+
+An endpoint lists the Schema Modules it implements in meta.schema_module:
+each is a versioned contract mounted at a namespace. contract() finds the
+endpoint and namespace that serve a contract and returns a ContractBinding,
+whose paths are relative to that namespace:
+
+    wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+    wifi.set('ssid', b'lab')
+    wifi.cmd('connect')
+
+A contract can be trusted-write: the Crazyflie then serves its SET and CMD
+requests over USB only, and refuses them over the radio with
+TrustedLinkRequiredError.
 """
 import logging
 import struct
@@ -56,13 +69,17 @@ from .apiservice_codec import ApiserviceErrorCode
 from .apiservice_codec import build_cmd
 from .apiservice_codec import build_get
 from .apiservice_codec import build_set
+from .apiservice_codec import ContractSpec
 from .apiservice_codec import decode_notify
+from .apiservice_codec import decode_schema_module
 from .apiservice_codec import fragment
 from .apiservice_codec import MalformedValueError
 from .apiservice_codec import MessageKind
 from .apiservice_codec import NO_ARG
+from .apiservice_codec import parse_contract_spec
 from .apiservice_codec import parse_response
 from .apiservice_codec import Reassembler
+from .apiservice_codec import SchemaModule
 from .apiservice_codec import TypedValue
 from .apiservice_codec import UnknownValue
 from .apiservice_codec import ValueType
@@ -76,7 +93,8 @@ __all__ = ['Apiservice', 'ApiserviceEndpoint', 'EndpointStatus', 'BridgeInfo', '
            'ApiserviceErrorCode', 'ApiserviceError', 'UnknownEndpointError', 'EndpointNotReadyError',
            'CrazyflieApiserviceError', 'EndpointError', 'ApiserviceTimeoutError', 'ApiserviceBusyError',
            'ApiserviceDisconnectedError', 'MessageTooLargeError', 'UnexpectedResponseError',
-           'MalformedValueError']
+           'MalformedValueError', 'TrustedLinkRequiredError', 'ContractBinding', 'ContractSpec', 'SchemaModule',
+           'ContractNotFoundError', 'AmbiguousContractError', 'SCHEMA_MODULE_COUNT_PATH', 'SCHEMA_MODULE_PATH']
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +125,11 @@ CMD_SET_NOTIFY = 0x01
 CMD_RESET = 0x02
 
 EVENT_NOTIFY_LOST = 0x01
+
+# The API Service Metadata paths that list the Schema Modules of an endpoint:
+# GET the count, then CMD the entry of each index (u8)
+SCHEMA_MODULE_COUNT_PATH = 'meta.schema_module_count'
+SCHEMA_MODULE_PATH = 'meta.schema_module'
 
 _ENDPOINT_READY = 1
 
@@ -187,6 +210,26 @@ class EndpointError(ApiserviceError):
         super().__init__('{}: {}'.format(name, detail) if detail else name)
 
 
+class TrustedLinkRequiredError(EndpointError):
+    """The Crazyflie refused the request: it needs a trusted link (ACCESS_DENIED).
+
+    The request is a SET or CMD under a trusted-write contract (see
+    SchemaModule.trusted_write) and came over an untrusted link, such as the
+    radio. It was never applied: send it over USB.
+    """
+
+    def __init__(self, code, detail):
+        super().__init__(code, detail)
+        self.args = ('The Crazyflie refused the request, it needs a trusted link: connect over USB',)
+
+
+def _endpoint_error(code, detail):
+    """The EndpointError of an ERROR answer. Chosen by the code, never by the detail."""
+    if code == ApiserviceErrorCode.ACCESS_DENIED:
+        return TrustedLinkRequiredError(code, detail)
+    return EndpointError(code, detail)
+
+
 class ApiserviceTimeoutError(ApiserviceError, TimeoutError):
     """No answer within the timeout. A request was sent: its outcome is unknown."""
 
@@ -205,6 +248,37 @@ class MessageTooLargeError(ApiserviceError):
 
 class UnexpectedResponseError(ApiserviceError):
     """The answer is not the one the call expects, for example OK when VALUE was expected"""
+
+
+class ContractNotFoundError(ApiserviceError):
+    """No endpoint serves the contract.
+
+    skipped lists (endpoint, error) for each endpoint whose Schema Modules
+    could not be read, for example because it was not ready.
+    """
+
+    def __init__(self, spec, skipped=()):
+        self.spec = spec
+        self.skipped = list(skipped)
+        message = 'No API Service endpoint serves {}'.format(spec)
+        if self.skipped:
+            message += ' (skipped {})'.format(', '.join(
+                '{}: {}'.format(endpoint.path, error) for endpoint, error in self.skipped))
+        super().__init__(message)
+
+
+class AmbiguousContractError(ApiserviceError):
+    """More than one endpoint or namespace serves the contract.
+
+    matches lists the ContractBindings found. Pick one, or ask a single
+    endpoint with ApiserviceEndpoint.contract().
+    """
+
+    def __init__(self, spec, matches):
+        self.spec = spec
+        self.matches = list(matches)
+        super().__init__('{} is served by {}'.format(spec, ', '.join(
+            '{}:{}'.format(b.endpoint.path, b.namespace) for b in self.matches)))
 
 
 class EndpointStatus(NamedTuple):
@@ -277,6 +351,8 @@ class ApiserviceEndpoint:
         self._session = session
         self.id = endpoint_id
         self.path = path
+        # The Schema Modules, read on first use (a tuple), or None
+        self._schema_modules = None
 
     def __repr__(self):
         return 'ApiserviceEndpoint(id={}, path={!r})'.format(self.id, self.path)
@@ -384,7 +460,7 @@ class ApiserviceEndpoint:
         if withheld is not None:
             # Raised outside the except clause, so that the original error,
             # and its detail, is not kept as __context__
-            raise EndpointError(withheld, 'detail withheld, the value of {} is secret'.format(path))
+            raise _endpoint_error(withheld, 'detail withheld, the value of {} is secret'.format(path))
         if response.kind != MessageKind.OK:
             raise UnexpectedResponseError('SET {} answered kind 0x{:02x}, expected OK'.format(path, response.kind))
 
@@ -424,11 +500,157 @@ class ApiserviceEndpoint:
         """
         self._apiservice._submit(self, message, callback)
 
+    def schema_modules(self, timeout=None):
+        """The Schema Modules this endpoint implements, a list of SchemaModule.
+
+        Read once per connection: GET meta.schema_module_count, then CMD
+        meta.schema_module for each index. timeout covers the whole read.
+        After the endpoint restarts with another firmware, call
+        refresh_contracts() to read them again.
+        """
+        modules = self._schema_modules
+        if modules is None:
+            modules = self._read_schema_modules(timeout)
+            self._schema_modules = modules
+        return list(modules)
+
+    def refresh_contracts(self):
+        """Forget the Schema Modules read on this connection: the next search reads them again"""
+        self._schema_modules = None
+
+    def find_contracts(self, contract, timeout=None):
+        """Bindings of every namespace of this endpoint that serves the contract.
+
+        contract is 'id@major.minor', for example 'bitcraze.wifi@1.0'. See
+        SchemaModule.satisfies() for the version rule.
+        """
+        spec = parse_contract_spec(contract)
+        return [ContractBinding(self, module) for module in self.schema_modules(timeout)
+                if module.satisfies(spec)]
+
+    def contract(self, contract, timeout=None):
+        """The binding of the one namespace of this endpoint that serves the contract.
+
+        Raises ContractNotFoundError, or AmbiguousContractError when several
+        namespaces serve it.
+        """
+        spec = parse_contract_spec(contract)
+        return _single(spec, self.find_contracts(spec, timeout), [])
+
+    def _read_schema_modules(self, timeout):
+        deadline = self._apiservice._deadline(timeout)
+        count = self.get(SCHEMA_MODULE_COUNT_PATH, max(0.0, _remaining(deadline)))
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise UnexpectedResponseError('{} answered {!r}, expected an integer'.format(
+                SCHEMA_MODULE_COUNT_PATH, count))
+        modules = []
+        for index in range(count):
+            entry = self.cmd(SCHEMA_MODULE_PATH, index, ValueType.U8, max(0.0, _remaining(deadline)))
+            if not isinstance(entry, bytes):
+                raise UnexpectedResponseError('{} {} answered {!r}, expected bytes'.format(
+                    SCHEMA_MODULE_PATH, index, entry))
+            module = decode_schema_module(entry)
+            if any(m.namespace == module.namespace for m in modules):
+                raise UnexpectedResponseError('{} declares namespace {!r} twice'.format(self.path, module.namespace))
+            modules.append(module)
+        return tuple(modules)
+
     def _call(self, message, timeout):
         response = parse_response(self.request_raw(message, timeout))
         if response.kind == MessageKind.ERROR:
-            raise EndpointError(response.error_code, response.detail)
+            raise _endpoint_error(response.error_code, response.detail)
         return response
+
+
+def _single(spec, matches, skipped):
+    if not matches:
+        raise ContractNotFoundError(spec, skipped)
+    if len(matches) > 1:
+        raise AmbiguousContractError(spec, matches)
+    return matches[0]
+
+
+class ContractBinding:
+    """A contract served by one namespace of one endpoint.
+
+    Paths are relative to the namespace: on a binding mounted at 'wifi',
+    get('ssid') reads wifi.ssid. The calls are those of ApiserviceEndpoint,
+    with the same timeouts and errors. A binding is valid for the connection
+    it was found on.
+    """
+
+    def __init__(self, endpoint, module):
+        self.endpoint = endpoint
+        self.module = module
+
+    @property
+    def namespace(self):
+        return self.module.namespace
+
+    @property
+    def contract_id(self):
+        return self.module.contract_id
+
+    @property
+    def version(self):
+        """(major, minor) of the contract as the endpoint implements it"""
+        return self.module.major, self.module.minor
+
+    @property
+    def trusted_write(self):
+        """True when the Crazyflie serves SET and CMD under this namespace over USB only"""
+        return self.module.trusted_write
+
+    def __repr__(self):
+        return 'ContractBinding({}@{}.{} at {}:{})'.format(
+            self.module.contract_id, self.module.major, self.module.minor, self.endpoint.path, self.namespace)
+
+    def path(self, path):
+        """The full endpoint path of a path relative to the namespace"""
+        if not isinstance(path, str):
+            raise TypeError('Path must be a str')
+        if not path:
+            raise ValueError('Path cannot be empty')
+        return '{}.{}'.format(self.namespace, path)
+
+    def get(self, path, timeout=None):
+        """Read a path. Returns the plain Python value."""
+        return self.endpoint.get(self.path(path), timeout)
+
+    def get_typed(self, path, timeout=None):
+        """Read a path. Returns a TypedValue, which also holds the wire type."""
+        return self.endpoint.get_typed(self.path(path), timeout)
+
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
+        """Write a path, as ApiserviceEndpoint.set(), stored and secret included"""
+        self.endpoint.set(self.path(path), value, value_type, timeout, stored=stored, secret=secret)
+
+    def cmd(self, path, arg=NO_ARG, arg_type=None, timeout=None):
+        """Run a command, with an optional argument. Returns its value, or None for OK."""
+        return self.endpoint.cmd(self.path(path), arg, arg_type, timeout)
+
+    @property
+    def notified(self):
+        """Caller of the change notifications under this namespace.
+
+        callback(path, value) gets the path relative to the namespace. It runs
+        on the incoming-packet thread. The Caller is kept per endpoint path and
+        namespace, so its callbacks survive a reconnect. Forwarding is per
+        endpoint: see set_notify().
+        """
+        return self.endpoint._apiservice._namespace_caller(self.endpoint.path, self.namespace)
+
+    @property
+    def notify_lost(self):
+        """Caller of the lost notification reports of the endpoint, see ApiserviceEndpoint"""
+        return self.endpoint.notify_lost
+
+    def set_notify(self, enabled, timeout=None):
+        """Enable or disable forwarding of the endpoint's notifications.
+
+        This applies to every namespace of the endpoint, not only this one.
+        """
+        self.endpoint.set_notify(enabled, timeout)
 
 
 class Apiservice:
@@ -451,6 +673,8 @@ class Apiservice:
         # Notification callers by endpoint path, kept across connections
         self._notified = {}
         self._notify_lost = {}
+        # Notification callers by (endpoint path, namespace), for ContractBinding
+        self._namespace_notified = {}
 
         # Imported here: apiservice_storage builds on this module
         from .apiservice_storage import Storage
@@ -475,6 +699,65 @@ class Apiservice:
             if endpoint.path == path:
                 return endpoint
         raise UnknownEndpointError('No API Service endpoint {!r}'.format(path))
+
+    def contracts(self, timeout=None):
+        """A binding for every Schema Module of every endpoint.
+
+        Endpoints whose Schema Modules cannot be read are skipped, with a
+        warning in the log. The timeout covers the whole search.
+        """
+        bindings, _ = self._scan(None, timeout)
+        return bindings
+
+    def find_contracts(self, contract, timeout=None):
+        """Bindings of every endpoint and namespace that serves the contract.
+
+        contract is 'id@major.minor', for example 'bitcraze.wifi@1.0'. A
+        module matches with the same ID and major and a minor at least the
+        requested one; a major 0 matches only its exact minor. Endpoints whose
+        Schema Modules cannot be read are skipped, with a warning in the log.
+        """
+        bindings, _ = self._scan(parse_contract_spec(contract), timeout)
+        return bindings
+
+    def contract(self, contract, timeout=None):
+        """The binding of the one endpoint and namespace that serves the contract.
+
+        Raises ContractNotFoundError, which lists the endpoints that could
+        not be read, or AmbiguousContractError when several serve it.
+        """
+        spec = parse_contract_spec(contract)
+        return _single(spec, *self._scan(spec, timeout))
+
+    def refresh_contracts(self):
+        """Forget the Schema Modules read on this connection, of every endpoint.
+
+        They are read once per connection; call this when an endpoint may have
+        restarted with another firmware.
+        """
+        with self._lock:
+            session = self._session
+        if session is not None and session.catalog is not None:
+            for endpoint in session.catalog:
+                endpoint.refresh_contracts()
+
+    def _scan(self, spec, timeout):
+        """Read the Schema Modules of every endpoint. Returns (bindings, skipped)."""
+        deadline = self._deadline(timeout)
+        bindings = []
+        skipped = []
+        for endpoint in self.endpoints(timeout):
+            try:
+                modules = endpoint.schema_modules(max(0.0, _remaining(deadline)))
+            except ApiserviceDisconnectedError:
+                raise
+            except ApiserviceError as e:
+                logger.warning('API Service: Schema Modules of %s skipped: %s', endpoint.path, e)
+                skipped.append((endpoint, e))
+                continue
+            bindings += [ContractBinding(endpoint, module) for module in modules
+                         if spec is None or module.satisfies(spec)]
+        return bindings, skipped
 
     def info(self, timeout=None):
         """Catalog size and bridge limits, or None without an API Service bridge"""
@@ -785,6 +1068,10 @@ class Apiservice:
         with self._lock:
             return self._notify_lost.setdefault(path, Caller())
 
+    def _namespace_caller(self, endpoint_path, namespace):
+        with self._lock:
+            return self._namespace_notified.setdefault((endpoint_path, namespace), Caller())
+
     @staticmethod
     def _endpoint_path(session, endpoint_id):
         catalog = session.catalog
@@ -814,10 +1101,14 @@ class Apiservice:
         except MalformedValueError as e:
             logger.warning('API Service: malformed NOTIFY from %s skipped: %s (%s)', endpoint_path, e, body.hex())
             return
+        namespace, _, relative = path.partition('.')
         with self._lock:
             caller = self._notified.get(endpoint_path)
+            namespace_caller = self._namespace_notified.get((endpoint_path, namespace)) if relative else None
         if caller is not None:
             self._call_each(caller, path, typed.value)
+        if namespace_caller is not None:
+            self._call_each(namespace_caller, relative, typed.value)
 
     def _event(self, session, data):
         if not session.reset_done:

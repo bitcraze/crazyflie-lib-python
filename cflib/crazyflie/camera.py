@@ -201,7 +201,7 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
         With stored=True the value is also stored in the Crazyflie, which sets
         it again each time the WiFi Camera Deck comes up. It is stored as a
         one-step script named after the path, see ApiserviceEndpoint.set() for
-        the details and errors. A path longer than a script name (31
+        the details and errors. A path longer than a script name (40
         characters) raises ValueError before anything is sent: record such a
         setting with record() in a script from Camera.stored() instead.
         """

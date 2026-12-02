@@ -33,9 +33,11 @@ from cflib.crazyflie.apiservice import TypedValue
 from cflib.crazyflie.apiservice import UnexpectedResponseError
 from cflib.crazyflie.apiservice import UnknownEndpointError
 from cflib.crazyflie.apiservice import ValueType
+from cflib.crazyflie.apiservice_storage import path_script_name
 from cflib.crazyflie.camera import Camera
 from cflib.crazyflie.camera import CameraFraming
 from cflib.crazyflie.camera import CameraNotFoundError
+from cflib.crazyflie.camera import CameraSetting
 from cflib.crazyflie.camera import ENDPOINT_PATH
 from cflib.crazyflie.camera import Factor
 from cflib.crazyflie.camera import Rect
@@ -324,9 +326,15 @@ class StoreTest(CameraTestBase):
         self.cf.apiservice.storage.delete.assert_called_once()
 
     def test_unstore_of_a_path_too_long_for_a_script_name(self):
-        with self.assertRaises(ValueError):
-            self.camera.auto_exposure_converge_range.unstore()
+        setting = CameraSetting(self.camera, 'camera.' + 'x' * 34, ValueType.U8)  # 41 characters
+        with self.assertRaisesRegex(ValueError, 'the limit is 40'):
+            setting.unstore()
         self.cf.apiservice.storage.delete.assert_not_called()
+
+    def test_every_path_fits_a_script_name(self):
+        for name, setting in self.camera.all_settings().items():
+            with self.subTest(name=name):
+                self.assertEqual(setting.path, path_script_name(setting.path))
 
     def test_stored_gives_a_script_of_the_deck(self):
         script = self.camera.stored('fixed_exposure', timeout=1)

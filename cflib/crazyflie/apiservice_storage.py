@@ -68,6 +68,7 @@ from .apiservice_codec import decode_script_list
 from .apiservice_codec import decode_step
 from .apiservice_codec import encode_script_id
 from .apiservice_codec import encode_step
+from .apiservice_codec import MAX_SCRIPT_NAME
 from .apiservice_codec import NO_ARG
 from .apiservice_codec import script_id_of
 from .apiservice_codec import Step
@@ -339,21 +340,22 @@ def path_script_name(path):
     """The script name that set(..., stored=True) uses for path: the path itself.
 
     The path must therefore also be a script name: a-z, 0-9, _ and ., at most
-    31 bytes. Otherwise ValueError names the rule it breaks, and the setting
-    cannot use the shortcut: record it with stored() under a name instead.
-    A script recorded with stored() under a name equal to a path is the one
-    the shortcut for that path replaces, and unstore() deletes.
+    MAX_SCRIPT_NAME (40) bytes. Otherwise ValueError names the rule it breaks,
+    and the setting cannot use the shortcut: record it with stored() under a
+    name instead. A script recorded with stored() under a name equal to a
+    path is the one the shortcut for that path replaces, and unstore() deletes.
     """
     check_step_path(path)
-    try:
-        check_script_name(path)
-    except ValueError as e:
-        error = e
+    if len(path) > MAX_SCRIPT_NAME:
+        rule = 'the path is {} characters, the limit is {}'.format(len(path), MAX_SCRIPT_NAME)
     else:
-        return path
-    # Raised outside the except block, so that it does not chain the original
-    raise ValueError('{!r} cannot be stored with stored=True, since its script is named with the path ({}); record '
-                     'it with stored() under a name instead'.format(path, error))
+        try:
+            check_script_name(path)
+            return path
+        except ValueError:
+            rule = "the path can only hold a-z, 0-9, '_' and '.'"
+    raise ValueError('Cannot store {!r} with stored=True: {}. Store it in a named script with stored() '
+                     'instead.'.format(path, rule))
 
 
 def stored(endpoint, name=''):
@@ -379,7 +381,7 @@ class StoredScript:
     The target cannot be cf:stm32, the store itself (ValueError).
 
     name is '' for the target's default script, or a-z, 0-9, _ and ., at
-    most 31 bytes (ValueError otherwise). Scripts of one target replay in
+    most 40 bytes (ValueError otherwise). Scripts of one target replay in
     byte order of their names, the default script first.
 
     The first recorded step reads the size limits, once: the target

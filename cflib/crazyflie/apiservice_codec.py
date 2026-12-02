@@ -500,7 +500,7 @@ STORE_ENDPOINT_PATH = 'cf:stm32'
 MAX_TARGET_PATH = 27
 # Longest script name, in bytes, for new scripts. A validation limit, not a
 # wire one: script IDs from the store are decoded whatever their name length.
-MAX_SCRIPT_NAME = 31
+MAX_SCRIPT_NAME = 40
 
 _TARGET_ENDPOINT = 0x00
 _TARGET_CONTRACT = 0x01
@@ -565,7 +565,7 @@ class ContractTarget(NamedTuple):
 
 
 def check_script_name(name):
-    """Check the name of a new script: [a-z0-9_.], at most 31 bytes. '' is the default script."""
+    """Check the name of a new script: [a-z0-9_.], at most 40 bytes. '' is the default script."""
     if not isinstance(name, str):
         raise TypeError('Script name must be a str')
     if not _SCRIPT_NAME_RE.match(name):

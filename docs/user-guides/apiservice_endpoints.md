@@ -187,7 +187,7 @@ with stored(cam, 'fixed_exposure') as script:
   `storage.delete()` and `unstore()` do not need the deck, so the scripts of a deck that is no longer attached can be
   deleted, with `storage.delete()` and its path. Reading, listing and running scripts also work at any time.
 * Each endpoint has a default script, named `''`, and can have named ones. Names use `a-z`, `0-9`, `_` and `.`,
-  at most 31 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
+  at most 40 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
   names. An endpoint's scripts run in alphabetical order of their names (byte order), the default script first.
 * `stored(endpoint, name='')` takes an `ApiserviceEndpoint`. Its path must be at most 27 printable ASCII
   characters, and it cannot be `cf:stm32`, the store itself: `stored()` raises `ValueError`.
@@ -215,7 +215,7 @@ target path and a long name, a script has slightly less room than `max_script`. 
 from the Crazyflie.
 
 Some limits are firmware configuration or validation rules, and a later firmware may raise them: the name length
-(31) and target path length (27), `max_script`, `max_message`, the store's byte budget and its number of scripts.
+(40) and target path length (27), `max_script`, `max_message`, the store's byte budget and its number of scripts.
 cflib checks the name and path rules itself when recording, and reads the others from the Crazyflie. What the store
 answers is decoded whatever the name and path lengths, so `scripts()` still lists scripts that a newer firmware
 allowed.
@@ -247,7 +247,7 @@ cam.unstore('camera.exposure')                                  # stop setting i
 * The script is named with the path itself: `camera.exposure` is stored as the script `camera.exposure`
   (`path_script_name()` in `cflib.crazyflie.apiservice_storage` gives it). Storing the same path again replaces
   its script, and `unstore()` deletes it (not an error when there is none).
-* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 31 characters. A path
+* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 40 characters. A path
   outside them cannot use the shortcut: `set(..., stored=True)` and `unstore()` raise `ValueError`, naming the
   rule, before anything is sent. Record such a setting with `stored()` under a name instead.
 * A script recorded with `stored()` under a name equal to a path is the one the shortcut for that path replaces

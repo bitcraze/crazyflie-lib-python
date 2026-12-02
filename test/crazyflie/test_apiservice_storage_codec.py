@@ -88,11 +88,11 @@ class ScriptIdTest(unittest.TestCase):
                 self.assertEqual(data, script_id_of('deck:bcCam', name))
 
     def test_names(self):
-        for name in ('', 'a', 'my_settings', '0_9', 'camera.exposure', '.', 'x' * 31):
+        for name in ('', 'a', 'my_settings', '0_9', 'camera.exposure', '.', 'x' * 40):
             with self.subTest(name=name):
                 check_script_name(name)
                 self.assertEqual(name, decode_script_id(encode_script_id('deck:bcCam', name))[1])
-        for name in ('A', 'my-settings', 'é', 'a b', 'x' * 32, 'a:b', 'a/b'):
+        for name in ('A', 'my-settings', 'é', 'a b', 'x' * 41, 'a:b', 'a/b'):
             with self.subTest(name=name):
                 with self.assertRaises(ValueError):
                     check_script_name(name)

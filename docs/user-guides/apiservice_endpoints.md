@@ -207,15 +207,30 @@ settings (below), they would run in the right order only because `camera.auto_ex
 `camera.exposure`, and the exposure would still be sent when turning auto exposure off had failed.
 
 Sizes are checked as each step is recorded, so a step that does not fit raises `MessageTooLargeError` at the line
-that adds it, and nothing is written. A step must fit the endpoint's `max_request` (64 bytes for the Camera Deck),
-a script must fit the store's `max_script` (180 bytes of steps by default), and the whole `storage.write` request
-must fit the bridge's `max_message` (256 bytes by default) and what `cf:stm32` takes. That request holds 18 bytes
-of overhead, the script ID (the target path and the name) and the steps, so **the name length counts**: with a long
-target path and a long name, a script has slightly less room than `max_script`. The first step reads these limits
-from the Crazyflie.
+that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the Camera Deck),
+and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
+limits depend on the version of `bitcraze.storage` that the firmware serves (`cf.apiservice.storage.version`, read
+by the first storage call of a connection):
+
+* **0.2 and later**: `max_script` is 1024 bytes of steps by default, and a script has at most `max_steps` steps
+  (40 by default). The full Camera Deck settings, 20 steps and about 630 bytes, fit. A script that fits one
+  `storage.write` request (below) is written with it. A larger one is written in a *write session* of several
+  requests: a begin, chunks of whole steps, and a commit. The old script stays stored, and is still the one run
+  when the deck comes up, until the last request of the session replaces it. Each chunk must fit the bridge's
+  `max_message` (256 bytes by default) and what `cf:stm32` takes, so one step can be at most 229 bytes. A script
+  is read back the same way, in pages of whole steps. This is all done by `commit()` and `read()`: the calls are
+  the same as for a small script. **A write that fails keeps the old script**, whatever its size. The store has one
+  write session at a time: while another client writes a large script, the store answers *busy* to a large write
+  and to a write or delete of that same script, and the call sends it again until its timeout (see below). The
+  write sessions of one program take turns.
+* **0.1**: `max_script` is 180 bytes of steps by default, and the whole script is written in one `storage.write`
+  request, which must fit the bridge's `max_message` (256 bytes by default) and what `cf:stm32` takes. That request
+  holds 18 bytes of overhead, the script ID (the target path and the name) and the steps, so **the name length
+  counts**: with a long target path and a long name, a script has slightly less room than `max_script`.
 
 Some limits are firmware configuration or validation rules, and a later firmware may raise them: the name length
-(31) and target path length (27), `max_script`, `max_message`, the store's byte budget and its number of scripts.
+(31) and target path length (27), `max_script`, `max_steps`, `max_message`, the store's byte budget and its number
+of scripts.
 cflib checks the name and path rules itself when recording, and reads the others from the Crazyflie. What the store
 answers is decoded whatever the name and path lengths, so `scripts()` still lists scripts that a newer firmware
 allowed.
@@ -294,12 +309,12 @@ A target is an `ApiserviceEndpoint` or an endpoint path such as `'deck:bcCam'`; 
 |--------|-------------|
 | `stored(endpoint, name='')` | A new recorder, the same as `stored()` above. |
 | `scripts(timeout=None)` | The stored scripts, in run order, as `ScriptInfo(target, name, crc, size)`. `size` and `crc` are those of the steps as `read()` gets them, secret values masked. The list is read in pages by index, so a write by another client meanwhile can skip or repeat an entry. |
-| `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. |
+| `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. From `bitcraze.storage` 0.2 the script is read in pages, each with the CRC of the whole script; when the script is rewritten between two pages, it is read again, once. |
 | `delete(target, name='', timeout=None)` | Delete a script. Deleting a script that does not exist is not an error. Works whether or not the target is online, so a path deletes the scripts of a deck that is no longer attached. After a timeout, whether the script was deleted is unknown: check with `scripts()`. |
 | `run(target, name='', timeout=None)` | Run one script now. Returns `RunResults`. Raises `ScriptNotFoundError` when the script is not stored. |
 | `run_all(timeout=None)` | Run every script now, in run order. Returns `RunResults`. A script written by another client during the run may be missing from it. |
 | `results(target, name='', timeout=None)` | `RunResults` of the last run of a script since the Crazyflie started, including the runs it made by itself when the endpoint came up. Without records (`ran` is `False`) when the script never ran or is unknown. `target` can also be a `ContractTarget` from `scripts()`. |
-| `free(timeout=None)` | Bytes left in the store. Each script costs its size plus a few bytes of overhead. Each script, a stored setting included, also takes one of the store's script slots (8 by default, a firmware Kconfig option): once they are taken, a write raises `StoreFullError` even with bytes left. Secret values count with their real length (see [Secret values](#secret-values)). |
+| `free(timeout=None)` | Bytes left in the store. Each script costs its size plus a few bytes of overhead. Each script, a stored setting included, also takes one of the store's script slots (8 by default, a firmware Kconfig option): once they are taken, a write raises `StoreFullError` even with bytes left. Secret values count with their real length (see [Secret values](#secret-values)). The budget counts scripts only, so a write can still raise `PersistentStorageFullError` while `free()` shows room (see below). |
 | `max_script(timeout=None)` | The largest script, in bytes of steps. |
 
 A run answers only when it has ended, and each step is a round trip to its endpoint, normally tens of
@@ -321,15 +336,35 @@ storage calls wait up to `DEFAULT_STORE_TIMEOUT` (15 s) by default instead of `d
 cover the typical case, not the worst cases above; pass a longer `timeout` when they matter. **A client timeout
 loses nothing**: the Crazyflie still serves the request, since a timeout does not cancel it. A run goes on, and
 `results()` gives its outcome once it has ended. After a timeout on a commit or a delete, whether the script was
-written or deleted is unknown: check with `read()` or `scripts()`.
+written or deleted is unknown: check with `read()` or `scripts()`. A large script is the exception: its write session
+replaces the script only at its last request, so a timeout or a dropped link before that request raises
+`WriteInterruptedError`, and nothing was written.
 
 The answer of a run has room for a limited number of results. When `run_all()` runs more scripts than fit, it
 reads the missing results with extra requests, so the `RunResults` it returns always has every stored script.
 
-Errors of the store itself come as `EndpointError`. Two of its `COMMAND_REJECTED` refusals of a write have their
-own subclass of `EndpointError`, with the same `code` and `detail`: `TargetOfflineError` (detail
-`target not online`, the endpoint path in `.target`) when a script with steps targets an endpoint that is not
-online, and `StoreFullError` (detail `storage full`) when the store has no slot or no bytes left for the script.
+Errors of the store itself come as `EndpointError`. Some of its `COMMAND_REJECTED` refusals of a write have their
+own subclass of `EndpointError`, with the same `code` and `detail`:
+
+* `TargetOfflineError` (detail `target not online`, the endpoint path in `.target`): a script with steps targets
+  an endpoint that is not online.
+* `StoreFullError` (detail `storage full`): the store has no slot or no bytes left in its budget for the script.
+* `PersistentStorageFullError`, a `StoreFullError` (detail `not enough room in persistent storage`): the
+  Crazyflie's persistent storage has no room for the script. The store shares it with persistent parameters and
+  Lighthouse data, which its budget does not count, and a write needs room for the old and the new script together
+  until it replaces the old one. So this can happen while `free()` still shows room. Deleting scripts or persistent
+  parameters makes room.
+* `WriteSessionLostError` (detail `no write session`), bitcraze.storage 0.2: the store ended the write session of a
+  large script before its commit. It ends a session that got no request for 10 s (a firmware Kconfig option), and a
+  reformat or a restart of the Crazyflie ends it too, for example an STM32 reset while the radio link stays up.
+  Nothing of the session was written, so the store holds what it held before, unless a reformat cleared it.
+  Committing again writes the whole script.
+
+None of these refusals writes anything. When a write session fails in any way, `commit()` asks the store
+to drop it before raising. While another client has a write session open, the store answers `busy` to a large
+write, and to a write or delete of the script being written: these calls send the request again every 100 ms until
+their timeout, then raise `ApiserviceBusyError`, and nothing was written. A client that went away leaves its
+session open for 10 s at most, so the default 15 s timeout outlasts it.
 
 `RunResults` holds one `ScriptResults(target, name, steps)` per script, and `steps` one `StepResult` per step.
 `run()` checks that the results it gets are those of the script it asked for (`UnexpectedResponseError`
@@ -442,7 +477,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `EndpointNotReadyError` | The endpoint is not ready. |
 | `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `READ_ONLY`. |
 | `ApiserviceTimeoutError` | No answer within the timeout. The request was sent: it may or may not have been applied. Also a `TimeoutError`. |
-| `ApiserviceBusyError` | The Crazyflie stayed busy until the timeout. The request was never applied and is safe to send again. |
+| `ApiserviceBusyError` | The Crazyflie stayed busy until the timeout. The request was never applied and is safe to send again. API storage raises it too when another client's write session is still open at the timeout. |
 | `ApiserviceDisconnectedError` | Not connected, or the connection ended during the call. |
 | `MessageTooLargeError` | The request is larger than the Crazyflie or the endpoint accepts. Nothing was sent. |
 | `CrazyflieApiserviceError` | Any other failure reported by the Crazyflie. `.errno` is the firmware's error number (see `FirmwareErrno`), and `.outcome_known` is `True` when the request is known not to have been applied. |
@@ -452,8 +487,11 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `SettingNotStoredError` | API storage: `set(..., stored=True)` set the value, but the store refused it. The store's error is in `__cause__`. In `cflib.crazyflie.apiservice_storage`. |
 | `SettingStoreUnknownError` | API storage: `set(..., stored=True)` set the value, but the store request timed out or the link dropped, so whether it is stored is unknown. In `cflib.crazyflie.apiservice_storage`. |
 | `StoreFullError` | API storage: a script cannot be written because the store has no slot or no bytes left. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
+| `PersistentStorageFullError` | API storage: a script cannot be written because the Crazyflie's persistent storage has no room for it, even if `free()` shows room. A `StoreFullError`. In `cflib.crazyflie.apiservice_storage`. |
 | `StoreVersionError` | API storage: `cf:stm32` does not serve a `bitcraze.storage` version this library speaks. In `cflib.crazyflie.apiservice_storage`. |
 | `TargetOfflineError` | API storage: a script with steps cannot be written because its endpoint is not attached and ready (deletes work offline). An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
+| `WriteSessionLostError` | API storage: the store ended the write session of a large script before its commit: it was idle for 10 s, or the Crazyflie restarted or reformatted its storage. Nothing of the session was written; commit again. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
+| `WriteInterruptedError` | API storage: the write session of a large script timed out or lost its link before its commit was sent. Nothing was written, the old script is kept. The timeout or disconnect error is in `__cause__`. In `cflib.crazyflie.apiservice_storage`. |
 
 When the Crazyflie is busy, because all its request slots are taken or the endpoint's own queue is full, the
 blocking calls send the request again until their timeout: every 10 ms, or, while the request slots are all taken

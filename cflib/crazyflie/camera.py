@@ -71,7 +71,8 @@ if TYPE_CHECKING:
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSetting', 'CameraFraming',
-           'Rect', 'Factor', 'ZoneWeights', 'ENDPOINT_PATH']
+           'Rect', 'Factor', 'ZoneWeights', 'Rgb', 'ColorMatrix', 'Gamma', 'GAMMA_INPUTS', 'LensShadingGains',
+           'ENDPOINT_PATH']
 
 # Path of the WiFi Camera Deck in the API Service catalog
 ENDPOINT_PATH = 'deck:bcCam'
@@ -139,26 +140,118 @@ def _decode_framing(data: bytes) -> CameraFraming:
     return CameraFraming(Rect(*v[0:4]), Factor(*v[4:6]), Factor(*v[6:8]), Factor(*v[8:10]))
 
 
+def _flatten(value: Any, rows: int, columns: int, what: str) -> list[int]:
+    """The values of rows sequences of columns values each, row by row"""
+    try:
+        grid = [tuple(row) for row in value]
+        if len(grid) != rows or any(len(row) != columns for row in grid):
+            raise ValueError('expected {} rows of {}'.format(rows, columns))
+        return [v for row in grid for v in row]
+    except (TypeError, ValueError) as e:
+        raise ValueError('Not valid {}: {!r} ({})'.format(what, value, e)) from None
+
+
+def _check_length(data: bytes, length: int, path: str) -> None:
+    if len(data) != length:
+        raise MalformedValueError('{} is {} bytes, expected {}'.format(path, len(data), length))
+
+
+def _encode_u8s(values: list[int], value: Any, what: str) -> bytes:
+    try:
+        return bytes(values)
+    except (TypeError, ValueError) as e:
+        raise ValueError('Not valid {}: {!r} ({})'.format(what, value, e)) from None
+
+
 # The auto exposure zones: a 4 x 4 grid, as 4 rows of 4 weights, top row first
 ZoneWeights = tuple[tuple[int, ...], ...]
 _ZONE_GRID = 4
 
 
 def _encode_zone_weights(weights: ZoneWeights) -> bytes:
-    try:
-        rows = [tuple(row) for row in weights]
-        if len(rows) != _ZONE_GRID or any(len(row) != _ZONE_GRID for row in rows):
-            raise ValueError('expected {0} rows of {0}'.format(_ZONE_GRID))
-        return bytes(weight for row in rows for weight in row)
-    except (TypeError, ValueError) as e:
-        raise ValueError('Not valid zone weights: {!r} ({})'.format(weights, e)) from None
+    return _encode_u8s(_flatten(weights, _ZONE_GRID, _ZONE_GRID, 'zone weights'), weights, 'zone weights')
 
 
 def _decode_zone_weights(data: bytes) -> ZoneWeights:
-    if len(data) != _ZONE_GRID * _ZONE_GRID:
-        raise MalformedValueError('camera.auto_exposure_zone_weights is {} bytes, expected {}'.format(
-            len(data), _ZONE_GRID * _ZONE_GRID))
+    _check_length(data, _ZONE_GRID * _ZONE_GRID, 'camera.auto_exposure_zone_weights')
     return tuple(tuple(data[row * _ZONE_GRID:(row + 1) * _ZONE_GRID]) for row in range(_ZONE_GRID))
+
+
+class Rgb(NamedTuple):
+    """A red, green and blue value"""
+    red: int
+    green: int
+    blue: int
+
+
+def _decode_scene_color(data: bytes) -> Rgb:
+    _check_length(data, 3, 'camera.auto_white_balance_scene_color')
+    return Rgb(*data)
+
+
+# The color matrix: 3 rows (brightness Y, blue difference Cb, red difference Cr)
+# of 3 factors (for red, green and blue), where 256 is 1. On the wire as 9 i16,
+# row by row, little endian.
+ColorMatrix = tuple[tuple[int, ...], ...]
+_MATRIX_SIZE = 3
+_MATRIX_FORMAT = '<9h'
+_MATRIX_LEN = struct.calcsize(_MATRIX_FORMAT)
+
+
+def _encode_color_matrix(matrix: ColorMatrix) -> bytes:
+    values = _flatten(matrix, _MATRIX_SIZE, _MATRIX_SIZE, 'color matrix')
+    try:
+        if any(isinstance(v, bool) for v in values):
+            raise TypeError('bool is not a factor')
+        return struct.pack(_MATRIX_FORMAT, *values)
+    except (TypeError, struct.error) as e:
+        raise ValueError('Not a valid color matrix: {!r} ({})'.format(matrix, e)) from None
+
+
+def _decode_color_matrix(data: bytes) -> ColorMatrix:
+    _check_length(data, _MATRIX_LEN, 'camera.color_matrix')
+    v = struct.unpack(_MATRIX_FORMAT, data)
+    return tuple(tuple(v[row * _MATRIX_SIZE:(row + 1) * _MATRIX_SIZE]) for row in range(_MATRIX_SIZE))
+
+
+# The sensor values (10 bit) that the points of the gamma curve are the outputs for
+GAMMA_INPUTS = (0, 16, 32, 64, 96, 128, 192, 256, 320, 384, 512, 640, 768, 896, 1023)
+Gamma = tuple[int, ...]
+
+
+def _encode_gamma(curve: Gamma) -> bytes:
+    values = _flatten((curve,), 1, len(GAMMA_INPUTS), 'gamma curve')
+    return _encode_u8s(values, curve, 'gamma curve')
+
+
+def _decode_gamma(data: bytes) -> Gamma:
+    _check_length(data, len(GAMMA_INPUTS), 'camera.gamma')
+    return tuple(data)
+
+
+class LensShadingGains(NamedTuple):
+    """The lens shading gains of each color of the sensor.
+
+    Each is 4 gains, one per quadrant around the middle of the view: top left,
+    top right, bottom right and bottom left, with mirror and flip off.
+    """
+    red: tuple[int, ...]
+    green_red: tuple[int, ...]
+    green_blue: tuple[int, ...]
+    blue: tuple[int, ...]
+
+
+_QUADRANTS = 4
+
+
+def _encode_lens_shading_gains(gains: LensShadingGains) -> bytes:
+    values = _flatten(gains, len(LensShadingGains._fields), _QUADRANTS, 'lens shading gains')
+    return _encode_u8s(values, gains, 'lens shading gains')
+
+
+def _decode_lens_shading_gains(data: bytes) -> LensShadingGains:
+    _check_length(data, len(LensShadingGains._fields) * _QUADRANTS, 'camera.lens_shading_gains')
+    return LensShadingGains(*(tuple(data[i:i + _QUADRANTS]) for i in range(0, len(data), _QUADRANTS)))
 
 
 class ReadOnlyCameraSetting(Generic[T]):
@@ -238,6 +331,20 @@ class Camera:
         self.framing: CameraSetting[CameraFraming] = CameraSetting(
             self, 'camera.framing', ValueType.BYTES, decode=_decode_framing, encode=_encode_framing)
         """The readout of the sensor. All fields are set together, and setting it restarts the video."""
+
+        self.mirror: CameraSetting[bool] = CameraSetting(self, 'camera.mirror', ValueType.BOOL)
+        """True to mirror the picture left-right. Setting it restarts the video.
+
+        The crop of framing is in the mirrored picture, so it stays the same
+        part of the picture, not of the scene.
+        """
+
+        self.flip: CameraSetting[bool] = CameraSetting(self, 'camera.flip', ValueType.BOOL)
+        """True to flip the picture top-bottom. Setting it restarts the video.
+
+        The crop of framing is in the flipped picture, so it stays the same
+        part of the picture, not of the scene.
+        """
 
         self.auto_exposure: CameraSetting[bool] = CameraSetting(self, 'camera.auto_exposure', ValueType.BOOL)
         """Automatic exposure on or off. Auto exposure sets exposure, gain_analog and gain_digital."""
@@ -333,16 +440,94 @@ class Camera:
             self, 'camera.auto_white_balance', ValueType.BOOL)
         """Automatic white balance on or off."""
 
-        self.red_gain: CameraSetting[int] = CameraSetting(self, 'camera.red_gain', ValueType.U16)
+        self.white_balance_red_gain: CameraSetting[int] = CameraSetting(
+            self, 'camera.white_balance_red_gain', ValueType.U16)
         """Raw 10-bit red gain relative to green, 0 to 1023, where 256 is 1.0.
 
         Setting it fails with COMMAND_REJECTED while auto_white_balance is on.
         """
 
-        self.blue_gain: CameraSetting[int] = CameraSetting(self, 'camera.blue_gain', ValueType.U16)
+        self.white_balance_blue_gain: CameraSetting[int] = CameraSetting(
+            self, 'camera.white_balance_blue_gain', ValueType.U16)
         """Raw 10-bit blue gain relative to green, 0 to 1023, where 256 is 1.0.
 
         Setting it fails with COMMAND_REJECTED while auto_white_balance is on.
+        """
+
+        self.auto_white_balance_speed: CameraSetting[int] = CameraSetting(
+            self, 'camera.auto_white_balance_speed', ValueType.U8)
+        """The step of auto white balance while red or blue is far from green, 0 to 255. Higher is faster.
+
+        Auto white balance moves the gains in these steps while red or blue is
+        far from green, in fine steps (auto_white_balance_fine_speed) close to
+        it, and not at all once both are within auto_white_balance_tolerance.
+        """
+
+        self.auto_white_balance_fine_speed: CameraSetting[int] = CameraSetting(
+            self, 'camera.auto_white_balance_fine_speed', ValueType.U8)
+        """The step of auto white balance while red or blue is close to green, 0 to 7. Higher is faster."""
+
+        self.auto_white_balance_tolerance: CameraSetting[int] = CameraSetting(
+            self, 'camera.auto_white_balance_tolerance', ValueType.U8)
+        """Auto white balance stops once red and blue are this close to green, 0 to 15, on the sensor's scale."""
+
+        self.auto_white_balance_min_brightness: CameraSetting[int] = CameraSetting(
+            self, 'camera.auto_white_balance_min_brightness', ValueType.U8)
+        """Darker pixels do not count for auto white balance and auto_white_balance_scene_color, 0 to 31."""
+
+        self.auto_white_balance_max_brightness: CameraSetting[int] = CameraSetting(
+            self, 'camera.auto_white_balance_max_brightness', ValueType.U8)
+        """Brighter pixels do not count for auto white balance and auto_white_balance_scene_color, 0 to 255."""
+
+        self.auto_white_balance_scene_color: ReadOnlyCameraSetting[Rgb] = ReadOnlyCameraSetting(
+            self, 'camera.auto_white_balance_scene_color', ValueType.BYTES, decode=_decode_scene_color)
+        """The average red, green and blue that auto white balance steers by, before the white balance gains.
+
+        Each is 0 to 255. Read-only. It is measured also while auto white balance is off.
+        """
+
+        self.color_matrix: CameraSetting[ColorMatrix] = CameraSetting(
+            self, 'camera.color_matrix', ValueType.BYTES, decode=_decode_color_matrix, encode=_encode_color_matrix)
+        """Turns red, green and blue into brightness (Y), blue difference (Cb) and red difference (Cr).
+
+        3 rows of 3 factors, in the order Y, Cb, Cr, each with the factors for
+        red, green and blue. 256 is 1, and each factor is -1024 to 1023. A
+        difference row (Cb or Cr) that does not add up to 0 tints gray.
+        """
+
+        self.saturation: CameraSetting[int] = CameraSetting(self, 'camera.saturation', ValueType.U8)
+        """Scales the color after color_matrix, 0 to 255: 128 leaves it as it is, 0 is gray."""
+
+        self.sharpness: CameraSetting[int] = CameraSetting(self, 'camera.sharpness', ValueType.U16)
+        """Sharpening, 0 to 1023. 0 gives the same picture as no sharpening."""
+
+        self.noise_reduction: CameraSetting[bool] = CameraSetting(self, 'camera.noise_reduction', ValueType.BOOL)
+        """Noise reduction on or off. Only off leaves the pixels unfiltered: strength 0 still smooths a little."""
+
+        self.noise_reduction_strength: CameraSetting[int] = CameraSetting(
+            self, 'camera.noise_reduction_strength', ValueType.U8)
+        """The strength of noise_reduction, 0 to 63."""
+
+        self.gamma: CameraSetting[Gamma] = CameraSetting(
+            self, 'camera.gamma', ValueType.BYTES, decode=_decode_gamma, encode=_encode_gamma)
+        """The gamma curve: 15 outputs, 0 to 255, for the sensor values in GAMMA_INPUTS.
+
+        A straight line gives the same picture as no curve. Auto exposure
+        measures the brightness before the curve, so a curve changes the
+        brightness of the picture.
+        """
+
+        self.lens_shading: CameraSetting[bool] = CameraSetting(self, 'camera.lens_shading', ValueType.BOOL)
+        """Lens shading correction on or off. It uses lens_shading_gains."""
+
+        self.lens_shading_gains: CameraSetting[LensShadingGains] = CameraSetting(
+            self, 'camera.lens_shading_gains', ValueType.BYTES,
+            decode=_decode_lens_shading_gains, encode=_encode_lens_shading_gains)
+        """Lens shading gains, 0 to 127, per color of the sensor and quadrant of the view: see LensShadingGains.
+
+        A gain brightens its quadrant more the further from the middle.
+        Mirror and flip do not change which part of the sensor a gain covers,
+        so a calibration stays right for the lens.
         """
 
     def endpoint(self, timeout: float | None = None) -> ApiserviceEndpoint:

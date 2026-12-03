@@ -22,13 +22,14 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-Set a few WiFi Camera Deck settings with cf.camera, then show its video in an OpenCV window.
+Set the WiFi Camera Deck settings with cf.camera, then show its video in an OpenCV window.
 
 The settings go through the Crazyflie, over the radio or USB. The video does
 not: the WiFi Camera Deck sends it over WiFi straight to this computer, so this
 computer must be on the same WiFi network as the deck.
 
-Set DECK_ADDRESS and the settings below, then run it. OpenCV is not a cflib
+Set DECK_ADDRESS and the values in SETTINGS below, then run it. A setting the
+deck rejects is printed, and the video starts anyway. OpenCV is not a cflib
 dependency, so install it on your venv or run:
 
     uv run --with opencv-python examples/wifi_camera/wifi_camera_stream.py
@@ -40,6 +41,7 @@ import struct
 import threading
 import time
 from collections import deque
+from typing import Any
 
 import cv2
 import numpy as np
@@ -49,7 +51,10 @@ from cflib.crazyflie import Crazyflie
 from cflib.crazyflie.apiservice import ApiserviceError
 from cflib.crazyflie.camera import Camera
 from cflib.crazyflie.camera import CameraFraming
+from cflib.crazyflie.camera import CameraSetting
 from cflib.crazyflie.camera import Factor
+from cflib.crazyflie.camera import GAMMA_INPUTS  # noqa: F401, for the gamma setting
+from cflib.crazyflie.camera import LensShadingGains  # noqa: F401, for the lens_shading_gains setting
 from cflib.crazyflie.camera import Rect
 from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
 from cflib.utils import uri_helper
@@ -59,20 +64,74 @@ uri = uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7')
 # The deck's IP address, or its mDNS name bccam-XXXXXX.local
 DECK_ADDRESS = 'bccam-XXXXXX.local'
 
-# Settings applied before the video starts. None leaves a setting as it is on the deck.
+# Settings applied before the video starts, in this order. None leaves a setting as it is on
+# the deck. See the docstrings in cflib/crazyflie/camera.py for what each one does.
 #
-# FRAMING is the part of the view and the size of the picture. The crop size must be a
+# framing is the part of the view and the size of the picture. The crop size must be a
 # multiple of 16x8 pixels times skip, binning and scale. Some that work:
 #   CameraFraming(Rect(0, 0, 1280, 720))                        1280x720, the whole view
 #   CameraFraming(Rect(0, 0, 1280, 720), scale=Factor(2, 2))    640x360, the whole view
 #   CameraFraming(Rect(0, 8, 1280, 704), skip=Factor(4, 4))     320x176, the whole view
 #   CameraFraming(Rect(320, 120, 640, 480))                     640x480, only the middle
+#
+# The deck rejects a manual exposure or gain while auto exposure is on, and a white balance
+# gain while auto white balance is on. When such a setting is given here and the auto mode is
+# left at None, the auto mode is turned off first.
+SETTINGS: dict[str, Any] = {
+    # Picture
+    'framing': CameraFraming(Rect(0, 0, 1280, 720), scale=Factor(2, 2)),
+    'color': True,                          # False for grayscale
+    'mirror': False,                         # True to mirror left-right
+    'flip': False,                           # True to flip top-bottom
 
-FRAMING: CameraFraming | None = CameraFraming(Rect(0, 0, 1280, 720), scale=Factor(2, 2))
-COLOR: bool | None = True               # False for grayscale
-AUTO_EXPOSURE: bool | None = None       # True or False
-EXPOSURE_US: int | None = None          # A manual exposure in microseconds. Turns auto exposure off.
-MAX_FRAME_RATE: int | None = None       # A ceiling on the frame rate, in frames per second
+    # Exposure
+    'auto_exposure': None,                  # True or False
+    'auto_exposure_target': None,           # 0 to 255
+    'auto_exposure_detect_range': None,     # 0 to 127
+    'auto_exposure_converge_range': None,   # 0 to 127
+    'auto_exposure_speed': None,            # 0 to 15, higher is faster
+    'auto_exposure_zone_weights': None,     # 4 rows of 4 weights 0 to 3, e.g. ((1, 1, 1, 1), (1, 3, 3, 1),
+    #                                         (1, 3, 3, 1), (1, 1, 1, 1)) to favour the middle
+    'auto_exposure_max_periods': None,      # 1 to 32 flicker periods
+    'exposure': None,                       # Manual exposure in microseconds, at most 800000
+    'gain_analog': None,                    # Manual, in sixteenths: 17 to 256 (16 is 1x)
+    'gain_digital': None,                   # Manual: 1, 2 or 4
+    'anti_flicker': None,                   # True or False
+    'mains_frequency': None,                # 50 or 60
+    'anti_flicker_force_min': None,         # True or False
+    'max_frame_rate': None,                 # A ceiling on the frame rate, in frames per second
+
+    # White balance
+    'auto_white_balance': None,                 # True or False
+    'white_balance_red_gain': None,             # Manual, 0 to 1023 (256 is 1.0)
+    'white_balance_blue_gain': None,            # Manual, 0 to 1023 (256 is 1.0)
+    'auto_white_balance_speed': None,           # 0 to 255, higher is faster
+    'auto_white_balance_fine_speed': None,      # 0 to 7, higher is faster
+    'auto_white_balance_tolerance': None,       # 0 to 15
+    'auto_white_balance_min_brightness': None,  # 0 to 31
+    'auto_white_balance_max_brightness': None,  # 0 to 255
+
+    # Color and image processing
+    'color_matrix': None,                   # 3 rows (Y, Cb, Cr) of 3 factors (R, G, B), 256 is 1,
+    #                                         each -1024 to 1023
+    'saturation': None,                     # 0 to 255, 128 leaves the color as it is
+    'sharpness': None,                      # 0 to 1023, 0 is no sharpening
+    'noise_reduction': None,                # True or False
+    'noise_reduction_strength': None,       # 0 to 63
+    'gamma': None,                          # 15 outputs 0 to 255, for the inputs in GAMMA_INPUTS
+    'lens_shading': None,                   # True or False
+    'lens_shading_gains': None,             # LensShadingGains(red, green_red, green_blue, blue), each
+    #                                         4 gains 0 to 127: top left, top right, bottom right, bottom left
+}
+
+# The auto mode that must be off before each manual setting can be set
+NEEDS_AUTO_OFF = {
+    'exposure': 'auto_exposure',
+    'gain_analog': 'auto_exposure',
+    'gain_digital': 'auto_exposure',
+    'white_balance_red_gain': 'auto_white_balance',
+    'white_balance_blue_gain': 'auto_white_balance',
+}
 
 STREAM_PORT = 5005
 # Each UDP packet starts with the frame number, the packet index and the packet count of the frame
@@ -162,18 +221,25 @@ class FrameRatePoller(threading.Thread):
 
 
 def apply_settings(camera: Camera):
-    if FRAMING is not None:
-        camera.framing.set(FRAMING)
-    if COLOR is not None:
-        camera.color.set(COLOR)
-    if EXPOSURE_US is not None:
-        # A manual exposure needs auto exposure off
-        camera.auto_exposure.set(False)
-        camera.exposure.set(EXPOSURE_US)
-    elif AUTO_EXPOSURE is not None:
-        camera.auto_exposure.set(AUTO_EXPOSURE)
-    if MAX_FRAME_RATE is not None:
-        camera.max_frame_rate.set(MAX_FRAME_RATE)
+    """Set each setting of SETTINGS that is not None. A setting that fails is printed and skipped."""
+    writable = {name: setting for name, setting in camera.all_settings().items() if isinstance(setting, CameraSetting)}
+    unknown = set(SETTINGS) - set(writable)
+    if unknown:
+        raise ValueError('Not writable camera settings: {}'.format(', '.join(sorted(unknown))))
+
+    settings = dict(SETTINGS)
+    for manual, auto in NEEDS_AUTO_OFF.items():
+        if settings.get(manual) is not None and settings.get(auto) is None:
+            settings[auto] = False
+
+    for name in writable:   # in the order of cf.camera, which sets auto modes before manual values
+        value = settings.get(name)
+        if value is None:
+            continue
+        try:
+            writable[name].set(value)
+        except (ApiserviceError, TypeError, ValueError) as e:
+            print('Could not set {} to {!r}: {}'.format(name, value, e))
 
 
 def show_stream(receiver: StreamReceiver, poller: FrameRatePoller):

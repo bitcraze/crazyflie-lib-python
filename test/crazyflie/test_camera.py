@@ -38,7 +38,10 @@ from cflib.crazyflie.camera import CameraFraming
 from cflib.crazyflie.camera import CameraNotFoundError
 from cflib.crazyflie.camera import ENDPOINT_PATH
 from cflib.crazyflie.camera import Factor
+from cflib.crazyflie.camera import GAMMA_INPUTS
+from cflib.crazyflie.camera import LensShadingGains
 from cflib.crazyflie.camera import Rect
+from cflib.crazyflie.camera import Rgb
 
 
 class CameraTestBase(unittest.TestCase):
@@ -113,6 +116,8 @@ class PresenceTest(CameraTestBase):
 FIRMWARE_TABLE = {
     'color': (ValueType.BOOL, True),
     'framing': (ValueType.BYTES, True),
+    'mirror': (ValueType.BOOL, True),
+    'flip': (ValueType.BOOL, True),
     'auto_exposure': (ValueType.BOOL, True),
     'auto_exposure_target': (ValueType.U8, True),
     'auto_exposure_detect_range': (ValueType.U8, True),
@@ -130,8 +135,22 @@ FIRMWARE_TABLE = {
     'max_frame_rate': (ValueType.U16, True),
     'frame_rate': (ValueType.U16, False),
     'auto_white_balance': (ValueType.BOOL, True),
-    'red_gain': (ValueType.U16, True),
-    'blue_gain': (ValueType.U16, True),
+    'white_balance_red_gain': (ValueType.U16, True),
+    'white_balance_blue_gain': (ValueType.U16, True),
+    'auto_white_balance_speed': (ValueType.U8, True),
+    'auto_white_balance_fine_speed': (ValueType.U8, True),
+    'auto_white_balance_tolerance': (ValueType.U8, True),
+    'auto_white_balance_min_brightness': (ValueType.U8, True),
+    'auto_white_balance_max_brightness': (ValueType.U8, True),
+    'auto_white_balance_scene_color': (ValueType.BYTES, False),
+    'color_matrix': (ValueType.BYTES, True),
+    'saturation': (ValueType.U8, True),
+    'sharpness': (ValueType.U16, True),
+    'noise_reduction': (ValueType.BOOL, True),
+    'noise_reduction_strength': (ValueType.U8, True),
+    'gamma': (ValueType.BYTES, True),
+    'lens_shading': (ValueType.BOOL, True),
+    'lens_shading_gains': (ValueType.BYTES, True),
 }
 
 # A framing as camera_api.c puts it on the wire: crop (16, 8, 640, 480), skip (1, 2), binning (1, 1), scale (2, 4)
@@ -141,6 +160,17 @@ FRAMING_BYTES = bytes((16, 0, 8, 0, 0x80, 0x02, 0xe0, 0x01, 1, 2, 1, 1, 2, 4))
 ZONE_BYTES = bytes((0, 1, 2, 3, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 0))
 ZONES = ((0, 1, 2, 3), (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0))
 FRAMING = CameraFraming(Rect(16, 8, 640, 480), Factor(1, 2), Factor(1, 1), Factor(2, 4))
+
+# A color matrix as camera_api.c puts it on the wire: 9 i16, row by row, little endian
+MATRIX = ((77, 150, 29), (-43, -85, 128), (128, -107, -21))
+MATRIX_BYTES = bytes((77, 0, 150, 0, 29, 0, 0xd5, 0xff, 0xab, 0xff, 128, 0, 128, 0, 0x95, 0xff, 0xeb, 0xff))
+
+GAMMA = (0, 10, 20, 35, 50, 62, 82, 99, 114, 128, 152, 175, 196, 216, 255)
+
+# Lens shading gains as camera_api.c puts them on the wire: R, Gr, Gb, B, each top left, top right,
+# bottom right, bottom left
+LENS_BYTES = bytes(range(16))
+LENS = LensShadingGains((0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11), (12, 13, 14, 15))
 
 
 class SettingTableTest(CameraTestBase):
@@ -206,11 +236,11 @@ class GetSetTest(CameraTestBase):
         # The range check is the codec's: run the setting against it
         from cflib.crazyflie.apiservice_codec import build_set
         self.endpoint.set.side_effect = lambda path, value, value_type, timeout: build_set(0, path, value, value_type)
-        self.camera.red_gain.set(1023)
+        self.camera.white_balance_red_gain.set(1023)
         with self.assertRaises(ValueError):
-            self.camera.red_gain.set(70000)
+            self.camera.white_balance_red_gain.set(70000)
         with self.assertRaises(TypeError):
-            self.camera.red_gain.set(1.5)
+            self.camera.white_balance_red_gain.set(1.5)
 
 
 class FramingTest(CameraTestBase):
@@ -276,10 +306,104 @@ class ZoneWeightsTest(CameraTestBase):
         self.endpoint.set.assert_not_called()
 
 
+class SceneColorTest(CameraTestBase):
+
+    def test_get_decodes(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20, 30)))
+        color = self.camera.auto_white_balance_scene_color.get()
+        self.assertEqual(color, Rgb(10, 20, 30))
+        self.assertEqual(color.blue, 30)
+
+    def test_wrong_length_is_malformed(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20)))
+        with self.assertRaises(MalformedValueError):
+            self.camera.auto_white_balance_scene_color.get()
+
+
+class ColorMatrixTest(CameraTestBase):
+
+    def test_get_decodes_signed_rows(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES)
+        self.assertEqual(self.camera.color_matrix.get(), MATRIX)
+
+    def test_set_encodes(self):
+        self.camera.color_matrix.set([list(row) for row in MATRIX])
+        self.endpoint.set.assert_called_once_with('camera.color_matrix', MATRIX_BYTES, ValueType.BYTES, None)
+
+    def test_wrong_length_is_malformed(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES[:-2])
+        with self.assertRaises(MalformedValueError):
+            self.camera.color_matrix.get()
+
+    def test_invalid_matrix_sends_nothing(self):
+        for bad in (None, MATRIX[:2], ((1, 2),) * 3, ((1, 2, 40000),) * 3, ((1, 2, 1.5),) * 3,
+                    ((1, 2, True),) * 3):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.camera.color_matrix.set(bad)
+        self.endpoint.set.assert_not_called()
+
+
+class GammaTest(CameraTestBase):
+
+    def test_one_output_per_input(self):
+        self.assertEqual(len(GAMMA_INPUTS), len(GAMMA))
+
+    def test_get_decodes(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA))
+        self.assertEqual(self.camera.gamma.get(), GAMMA)
+
+    def test_set_encodes(self):
+        self.camera.gamma.set(list(GAMMA))
+        self.endpoint.set.assert_called_once_with('camera.gamma', bytes(GAMMA), ValueType.BYTES, None)
+
+    def test_wrong_length_is_malformed(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA[:-1]))
+        with self.assertRaises(MalformedValueError):
+            self.camera.gamma.get()
+
+    def test_invalid_curve_sends_nothing(self):
+        for bad in (None, GAMMA[:-1], GAMMA + (255,), GAMMA[:-1] + (256,), GAMMA[:-1] + ('x',)):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.camera.gamma.set(bad)
+        self.endpoint.set.assert_not_called()
+
+
+class LensShadingGainsTest(CameraTestBase):
+
+    def test_get_decodes_per_color(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
+        gains = self.camera.lens_shading_gains.get()
+        self.assertEqual(gains, LENS)
+        self.assertEqual(gains.green_blue, (8, 9, 10, 11))
+
+    def test_set_encodes(self):
+        self.camera.lens_shading_gains.set(LENS)
+        self.endpoint.set.assert_called_once_with('camera.lens_shading_gains', LENS_BYTES, ValueType.BYTES, None)
+
+    def test_replace(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
+        self.camera.lens_shading_gains.set(self.camera.lens_shading_gains.get()._replace(blue=(0, 0, 0, 0)))
+        self.assertEqual(self.endpoint.set.call_args[0][1], LENS_BYTES[:12] + bytes(4))
+
+    def test_wrong_length_is_malformed(self):
+        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES[:-1])
+        with self.assertRaises(MalformedValueError):
+            self.camera.lens_shading_gains.get()
+
+    def test_invalid_gains_sends_nothing(self):
+        for bad in (None, LENS[:3], ((1, 1, 1),) * 4, ((1, 1, 1, 1),) * 3 + ((1, 1, 1, 256),)):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.camera.lens_shading_gains.set(bad)
+        self.endpoint.set.assert_not_called()
+
+
 class ReadAllTest(CameraTestBase):
 
     def test_read_all(self):
-        bytes_values = {'camera.framing': FRAMING_BYTES, 'camera.auto_exposure_zone_weights': ZONE_BYTES}
+        bytes_values = {'camera.framing': FRAMING_BYTES, 'camera.auto_exposure_zone_weights': ZONE_BYTES,
+                        'camera.auto_white_balance_scene_color': bytes((1, 2, 3)),
+                        'camera.color_matrix': MATRIX_BYTES, 'camera.gamma': bytes(GAMMA),
+                        'camera.lens_shading_gains': LENS_BYTES}
 
         def get_typed(path, timeout):
             value_type = FIRMWARE_TABLE[path[len('camera.'):]][0]
@@ -293,6 +417,10 @@ class ReadAllTest(CameraTestBase):
         self.assertEqual(set(values), set(FIRMWARE_TABLE))
         self.assertEqual(values['framing'], FRAMING)
         self.assertEqual(values['auto_exposure_zone_weights'], ZONES)
+        self.assertEqual(values['auto_white_balance_scene_color'], Rgb(1, 2, 3))
+        self.assertEqual(values['color_matrix'], MATRIX)
+        self.assertEqual(values['gamma'], GAMMA)
+        self.assertEqual(values['lens_shading_gains'], LENS)
         self.assertEqual(values['frame_rate'], 7)
         self.assertIs(values['color'], True)
 

@@ -38,7 +38,9 @@ from test.crazyflie.test_apiservice import value
 from test.crazyflie.test_apiservice import wait_until
 from unittest import mock
 
+from cflib.crazyflie.apiservice import ApiserviceBusyError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
+from cflib.crazyflie.apiservice import ApiserviceEndpoint
 from cflib.crazyflie.apiservice import ApiserviceError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
@@ -52,10 +54,12 @@ from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import _decode_path
 from cflib.crazyflie.apiservice_codec import build_cmd
 from cflib.crazyflie.apiservice_codec import ContractTarget
+from cflib.crazyflie.apiservice_codec import decode_schema_modules
 from cflib.crazyflie.apiservice_codec import decode_script_id
 from cflib.crazyflie.apiservice_codec import decode_steps
 from cflib.crazyflie.apiservice_codec import decode_value
 from cflib.crazyflie.apiservice_codec import encode_script_id
+from cflib.crazyflie.apiservice_codec import encode_step
 from cflib.crazyflie.apiservice_codec import encode_value
 from cflib.crazyflie.apiservice_codec import MessageKind
 from cflib.crazyflie.apiservice_codec import NO_ARG
@@ -65,6 +69,7 @@ from cflib.crazyflie.apiservice_codec import UnknownValue
 from cflib.crazyflie.apiservice_storage import DEFAULT_RUN_TIMEOUT
 from cflib.crazyflie.apiservice_storage import DEFAULT_STORE_TIMEOUT
 from cflib.crazyflie.apiservice_storage import path_script_name
+from cflib.crazyflie.apiservice_storage import PersistentStorageFullError
 from cflib.crazyflie.apiservice_storage import RunResults
 from cflib.crazyflie.apiservice_storage import ScriptInfo
 from cflib.crazyflie.apiservice_storage import ScriptNotFoundError
@@ -77,6 +82,8 @@ from cflib.crazyflie.apiservice_storage import StoredScript
 from cflib.crazyflie.apiservice_storage import StoreFullError
 from cflib.crazyflie.apiservice_storage import StoreVersionError
 from cflib.crazyflie.apiservice_storage import TargetOfflineError
+from cflib.crazyflie.apiservice_storage import WriteInterruptedError
+from cflib.crazyflie.apiservice_storage import WriteSessionLostError
 
 STORE_ID = 0
 CAM_ID = 1
@@ -86,8 +93,17 @@ STEP_AUTO_EXPOSURE = bytes.fromhex('1a020014' + b'camera.auto_exposure'.hex() + 
 STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001')
 
 
+SCHEMA_0_1 = b'\x01\x07storage\x10bitcraze.storage\x00\x01'
+SCHEMA_0_2 = b'\x01\x07storage\x10bitcraze.storage\x00\x02'
+
+
 class FakeStore:
-    """The storage.* paths of cf:stm32, as the storage slice spec describes them"""
+    """The storage.* paths of cf:stm32, as the storage slice spec describes them.
+
+    It serves bitcraze.storage 0.1, and the paths 0.2 adds (streamed writes,
+    paged reads, storage.max_steps) when schema_modules gives a minor version
+    of 2 or more, as the design note of large scripts describes them.
+    """
 
     def __init__(self):
         self.max_script = 180
@@ -107,22 +123,52 @@ class FakeStore:
         self.hold_run = False
         self.running = False
         # meta.schema_modules: count, then [ns_len, ns, id_len, id, major, minor]
-        self.schema_modules = b'\x01\x07storage\x10bitcraze.storage\x00\x01'
+        self.schema_modules = SCHEMA_0_1
+        # 0.2: most steps of a script, room for steps in a storage.read answer
+        self.max_steps = 40
+        self.read_room = 248
+        # 0.2: the open write session, a dict, and the last session token
+        self.session = None
+        self.token = 0
+        # 0.2: path -> (code, detail) the store answers instead of serving it
+        self.fail = {}
+        # 0.2: bytes the persistent storage can still give a write, None
+        # for plenty; a write that needs more is refused (not enough room)
+        self.persistent_room = None
+        # Type of the argument of the request being served
+        self.arg_type = None
+        # 0.2: called with the request of each write_chunk, and with the first
+        # step index of each paged storage.read, before it is served
+        self.on_chunk = None
+        self.on_read = None
         # Added to the CRC storage.read gives, to test the check
         self.crc_offset = 0
         # Capacity of a reply: run-all leaves out the groups that do not fit
         self.response_limit = 252
 
+    @property
+    def streams(self):
+        """True when the store serves 0.2: streamed writes and paged reads"""
+        modules = decode_schema_modules(self.schema_modules)
+        return any(contract_id == 'bitcraze.storage' and minor >= 2 for _, contract_id, _, minor in modules)
+
     def handle(self, request):
         kind = request[0]
         path, offset = _decode_path(request, 2)
-        arg = decode_value(request[offset:]).value if offset < len(request) else NO_ARG
+        typed = decode_value(request[offset:]) if offset < len(request) else None
+        arg = typed.value if typed is not None else NO_ARG
+        self.arg_type = typed.type if typed is not None else None
+        if path in self.fail:
+            return error(request, *self.fail[path])
+        if path.startswith('storage.write_') and not self.streams:
+            return error(request, ApiserviceErrorCode.UNKNOWN_PATH, b'no such path')
+        if kind == MessageKind.GET and path == 'storage.max_steps' and self.streams:
+            return value(request, encode_value(self.max_steps, ValueType.U8))
         if kind == MessageKind.GET:
             if path == 'meta.schema_modules':
                 return value(request, encode_value(self.schema_modules))
             if path == 'storage.free':
-                used = sum(len(s) for s in self.scripts.values())
-                return value(request, encode_value(self.budget - used, ValueType.U16))
+                return value(request, encode_value(max(0, self.budget - self._used()), ValueType.U16))
             if path == 'storage.max_script':
                 return value(request, encode_value(self.max_script, ValueType.U16))
             if path == 'storage.count':
@@ -169,26 +215,171 @@ class FakeStore:
         return value(request, encode_value(data))
 
     def _storage_read(self, request, arg):
-        key, _ = self._script(arg)
+        key, rest = self._script(arg)
         masked = self.masked(self.scripts.get(key, b''))
         crc = (zlib.crc32(masked) + self.crc_offset) & 0xffffffff
+        if self.streams and rest:
+            # Paged: as many whole masked steps as fit, from step index rest[0]
+            if len(rest) != 1:
+                return error(request, ApiserviceErrorCode.INVALID_VALUE, b'trailing bytes after script_id')
+            if self.on_read is not None:
+                self.on_read(rest[0])
+                masked = self.masked(self.scripts.get(key, b''))
+                crc = (zlib.crc32(masked) + self.crc_offset) & 0xffffffff
+            offset = 0
+            for _ in range(rest[0]):
+                if offset >= len(masked):
+                    break
+                offset += 1 + masked[offset]
+            end = offset
+            while end < len(masked) and end + 1 + masked[end] - offset <= self.read_room:
+                end += 1 + masked[end]
+            masked = masked[offset:end]
+        elif self.streams and len(masked) > self.read_room:
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'script too large for one read')
         return value(request, encode_value(struct.pack('<I', crc) + masked))
+
+    def _used(self, key=None, size=0):
+        """Bytes of the budget used, with key at size, and the open session at its new size"""
+        sizes = {k: len(steps) for k, steps in self.scripts.items()}
+        if self.session is not None:
+            sizes[self.session['key']] = self.session['size']
+        if key is not None:
+            sizes[key] = size
+        return sum(sizes.values())
+
+    def _check_room(self, request, key, size):
+        """The error answer when the budget or the persistent storage has no room for size bytes of key"""
+        if self._used(key, size) > self.budget:
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'storage full')
+        if self.persistent_room is not None and len(script_id_of(*key)) + size > self.persistent_room:
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'not enough room in persistent storage')
+        return None
 
     def _storage_write(self, request, arg):
         if self.write_error is not None:
             return error(request, *self.write_error)
         key, steps = self._script(arg)
+        if self.streams and self.session is not None and self.session['key'] == key:
+            # The script being written: the session ends only by itself
+            return error(request, ApiserviceErrorCode.BUSY, b'script being written')
         # Same order of checks as the firmware: a delete is accepted whether
         # or not the target is online; a write with steps needs it online
         if steps:
             if len(steps) > self.max_script:
                 return error(request, ApiserviceErrorCode.INVALID_VALUE, b'script too large')
+            if self.streams and len(decode_steps(steps)) > self.max_steps:
+                return error(request, ApiserviceErrorCode.INVALID_VALUE, b'too many steps')
             decode_steps(steps)
             if not self.is_online(key[0]):
                 return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+            refusal = self._check_room(request, key, len(steps))
+            if refusal is not None:
+                return refusal
             self.scripts[key] = steps
         else:
             self.scripts.pop(key, None)
+        return ok(request)
+
+    # 0.2 streamed writes, as the firmware answers them (protocol-notes.md)
+
+    def _wrong_type(self, request, expected=ValueType.BYTES):
+        if self.arg_type != expected:
+            return error(request, ApiserviceErrorCode.UNSUPPORTED_VALUE_TYPE, b'')
+        return None
+
+    def _storage_write_begin(self, request, arg):
+        refusal = self._wrong_type(request)
+        if refusal is not None:
+            return refusal
+        if self.session is not None:
+            # Another session is open: it is left as it is
+            return error(request, ApiserviceErrorCode.BUSY, b'write session open')
+        try:
+            key, rest = self._script(arg)
+        except ValueError:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'expected script_id and size')
+        if len(rest) != 2:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'expected script_id and size')
+        if key[0] == 'cf:stm32':
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'cannot target cf:stm32')
+        size = struct.unpack('<H', rest)[0]
+        if size == 0:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'no steps')
+        if size > self.max_script:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'script too large')
+        if not self.is_online(key[0]):
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+        refusal = self._check_room(request, key, size)
+        if refusal is not None:
+            return refusal
+        self.token = self.token % 255 + 1
+        self.session = {'token': self.token, 'key': key, 'size': size, 'steps': b'', 'count': 0}
+        return value(request, encode_value(self.token, ValueType.U8))
+
+    def _session_of(self, request, arg):
+        """The open session that arg names; else, with it untouched, the error answer"""
+        refusal = self._wrong_type(request)
+        if refusal is not None:
+            return None, refusal
+        if not arg or self.session is None or self.session['token'] != arg[0]:
+            return None, error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'no write session')
+        return self.session, None
+
+    def _end_with(self, request, code, detail):
+        self.session = None
+        return error(request, code, detail)
+
+    def _storage_write_chunk(self, request, arg):
+        if self.on_chunk is not None:
+            self.on_chunk(request)
+        session, answer = self._session_of(request, arg)
+        if session is None:
+            return answer
+        if len(arg) < 3:
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'expected session and offset')
+        offset = struct.unpack_from('<H', arg, 1)[0]
+        steps = arg[3:]
+        if not steps:
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'no steps')
+        if offset != len(session['steps']):
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'chunk out of order')
+        if offset + len(steps) > session['size']:
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'chunk past the declared size')
+        try:
+            count = len(decode_steps(steps))
+        except ValueError:
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'truncated step')
+        if session['count'] + count > self.max_steps:
+            return self._end_with(request, ApiserviceErrorCode.INVALID_VALUE, b'too many steps')
+        session['steps'] += steps
+        session['count'] += count
+        return ok(request)
+
+    def _storage_write_commit(self, request, arg):
+        session, answer = self._session_of(request, arg)
+        if session is None:
+            return answer
+        # The session ends whatever the answer
+        self.session = None
+        if len(arg) != 5:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'expected session and crc')
+        if len(session['steps']) != session['size']:
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'script incomplete')
+        if struct.unpack_from('<I', arg, 1)[0] != zlib.crc32(session['steps']):
+            return error(request, ApiserviceErrorCode.INVALID_VALUE, b'crc mismatch')
+        if not self.is_online(session['key'][0]):
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+        self.scripts[session['key']] = session['steps']
+        self.last_results.pop(session['key'], None)
+        return ok(request)
+
+    def _storage_write_abort(self, request, token):
+        refusal = self._wrong_type(request, ValueType.U8)
+        if refusal is not None:
+            return refusal
+        if self.session is not None and self.session['token'] == token:
+            self.session = None
         return ok(request)
 
     def _run_one(self, key):
@@ -498,7 +689,7 @@ class StoredScriptTest(StorageTestBase):
         self.assertIs(self.sut.storage, script._storage)
 
     def test_step_too_large_for_the_endpoint(self):
-        # Fixture: the WiFi Camera Deck takes 64 B requests
+        # Fixture: an endpoint that takes 64 B requests
         self.fw.limits[CAM_ID] = (64, 64)
         script = stored(self.cam())
         script.set('a', 'x' * 58)  # 2 + 2 + 2 + 58 = 64
@@ -1645,6 +1836,719 @@ class NoStoreTest(StorageTestBase):
     def test_no_store_endpoint(self):
         with self.assertRaisesRegex(UnknownEndpointError, 'cf:stm32'):
             self.sut.storage.scripts()
+
+
+def camera_script(script, steps=20, size=626):
+    """Record a script like the Camera Deck's full settings: 20 steps, 626 bytes by default.
+
+    Each step is a SET of a u32 of 10 + len(path) bytes.
+    """
+    lengths = [(size - 10 * steps) // steps] * steps
+    for i in range(size - 10 * steps - sum(lengths)):
+        lengths[i] += 1
+    for i, length in enumerate(lengths):
+        path = 'camera.p{:02d}'.format(i)
+        script.set(path + '_' * (length - len(path)), i * 1000, ValueType.U32)
+    return script
+
+
+class StreamedStorageTest(StorageTestBase):
+    """bitcraze.storage 0.2: large scripts written in a session and read in pages"""
+
+    def setUp(self):
+        super().setUp()
+        self.store.schema_modules = SCHEMA_0_2
+        self.store.max_script = 1024
+        self.store.budget = 2048
+
+    def paths(self):
+        return [_decode_path(r, 2)[0] for r in self.store_requests(MessageKind.CMD)]
+
+    def args(self, path):
+        return [decode_value(r[_decode_path(r, 2)[1]:]).value for r in self.store_requests(MessageKind.CMD, path)]
+
+    def test_full_camera_script_is_written_in_chunks_of_whole_steps(self):
+        # Fixture
+        script = camera_script(stored(self.cam(), 'full'))
+        self.assertEqual((20, 626), (len(script.steps), script.size))
+        steps = b''.join(script._encoded)
+
+        # Test
+        script.commit()
+
+        # Assert: 1 begin, 3 chunks of whole steps of at most 229 bytes, 1 commit
+        self.assertEqual(['storage.write_begin'] + ['storage.write_chunk'] * 3 + ['storage.write_commit'], self.paths())
+        token = self.store.token
+        self.assertEqual([encode_script_id('deck:bcCam', 'full') + struct.pack('<H', 626)],
+                         self.args('storage.write_begin'))
+        offset = 0
+        for chunk in self.args('storage.write_chunk'):
+            self.assertEqual((token, offset), struct.unpack_from('<BH', chunk))
+            self.assertLessEqual(len(chunk) - 3, 229)
+            decode_steps(chunk[3:])
+            offset += len(chunk) - 3
+        self.assertEqual(626, offset)
+        self.assertEqual([struct.pack('<BI', token, zlib.crc32(steps))], self.args('storage.write_commit'))
+        self.assertEqual(steps, self.store.scripts[('deck:bcCam', 'full')])
+        self.assertIsNone(self.store.session)
+        self.assertTrue(all(len(r) <= 256 for r in self.store_requests(MessageKind.CMD, 'storage.write_chunk')))
+
+    def test_full_camera_script_reads_back_in_pages_and_runs(self):
+        # Fixture
+        script = camera_script(stored(self.cam(), 'full'))
+        script.commit()
+        self.fw.requests.clear()
+
+        # Test
+        steps = self.sut.storage.read(self.cam(), 'full')
+
+        # Assert: pages of whole steps by step index, until an empty one
+        self.assertEqual(script.steps, steps)
+        firsts = [arg[-1] for arg in self.args('storage.read')]
+        self.assertEqual(0, firsts[0])
+        self.assertEqual(20, firsts[-1])
+        self.assertEqual(4, len(firsts))
+        self.assertTrue(script.run().ok)
+
+    def test_commit_and_run_of_a_large_script(self):
+        results = camera_script(stored(self.cam(), 'full')).commit_and_run()
+        self.assertTrue(results.ok)
+        self.assertEqual(20, len(results.scripts[0].steps))
+
+    def test_a_script_that_fits_one_write_is_written_with_it(self):
+        # Fixture: 18 + 13 (script ID) + 225 = 256 bytes
+        script = stored(self.cam())
+        script.set('a', 'x' * 218)  # 1 + 2 + 2 + 2 + 218 = 225
+        self.assertEqual(225, script.size)
+
+        # Test
+        script.commit()
+
+        # Assert
+        self.assertEqual(['storage.write'], self.paths())
+        self.assertIn(('deck:bcCam', ''), self.store.scripts)
+
+    def test_one_byte_more_than_one_write_takes_a_session(self):
+        # Fixture: 18 + 13 + 226 = 257 bytes
+        script = stored(self.cam())
+        script.set('a', 'x' * 219)
+
+        # Test
+        script.commit()
+
+        # Assert
+        self.assertEqual(['storage.write_begin', 'storage.write_chunk', 'storage.write_commit'], self.paths())
+
+    def test_long_name_takes_a_session_rather_than_less_room(self):
+        # Fixture: the 0.1 limit of a long name (see test_long_name_leaves_less_room_in_the_bridge_message)
+        script = stored(self.cam(), 'x' * 31)
+        script.set('a', 'x' * 193)
+
+        # Test
+        script.commit()
+
+        # Assert
+        self.assertEqual(['storage.write_begin', 'storage.write_chunk', 'storage.write_commit'], self.paths())
+        self.assertIn(('deck:bcCam', 'x' * 31), self.store.scripts)
+
+    def test_delete_is_an_empty_write(self):
+        # Fixture
+        camera_script(stored(self.cam(), 'full')).commit()
+        self.fw.requests.clear()
+
+        # Test
+        with stored(self.cam(), 'full'):
+            pass
+        self.sut.storage.delete('deck:bcCam', 'full')
+
+        # Assert
+        self.assertEqual(['storage.write', 'storage.write'], self.paths())
+        self.assertEqual({}, self.store.scripts)
+
+    def test_limits_are_read_once_with_max_steps(self):
+        # Test
+        for name in ('a', 'b'):
+            stored(self.cam(), name).set('a', 'x')
+        camera_script(stored(self.cam(), 'full')).commit()
+
+        # Assert
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'storage.max_script')))
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'storage.max_steps')))
+        self.assertEqual(1024, self.sut.storage.max_script())
+
+    def test_store_0_1_is_not_asked_for_max_steps(self):
+        self.store.schema_modules = SCHEMA_0_1
+        self.store.max_script = 180
+        stored(self.cam()).set('a', 'x')
+        self.assertEqual([], self.store_requests(MessageKind.GET, 'storage.max_steps'))
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'storage.max_script')))
+
+    def test_too_many_steps(self):
+        # Fixture
+        self.store.max_steps = 3
+        script = stored(self.cam())
+        for _ in range(3):
+            script.cmd('b')
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 3 .* 4 steps, the store takes at most 3'):
+            script.cmd('b')
+
+        # Assert
+        self.assertEqual(3, len(script.steps))
+
+    def test_script_too_large_for_the_store(self):
+        # Fixture: 626 + 398 = 1024 bytes
+        script = camera_script(stored(self.cam(), 'full'))
+        script.set('a', 'x' * 191)  # 1 + 2 + 2 + 2 + 191 = 198
+        script.set('a', 'x' * 193)  # 200
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 22 .* 1029 bytes, the store takes at most 1024'):
+            script.cmd('b')
+
+        # Assert
+        self.assertEqual(1024, script.size)
+        script.commit()
+        self.assertEqual(1024, len(self.store.scripts[('deck:bcCam', 'full')]))
+
+    def test_step_must_fit_a_chunk(self):
+        # Fixture: a chunk carries 256 - 27 = 229 bytes of steps
+        script = stored(self.cam())
+        script.set('a', 'x' * 222)  # 1 + 2 + 2 + 2 + 222 = 229
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, 'Step 1 .* is 230 bytes, the store takes steps of at most '
+                                                          '229'):
+            script.set('a', 'x' * 223)
+
+        # Assert
+        script.commit()
+        self.assertEqual(1, len(self.store_requests(MessageKind.CMD, 'storage.write_chunk')))
+
+    def test_store_max_request_sets_the_chunk_size(self):
+        # Fixture: chunks of at most 128 - 27 = 101 bytes, so 3 steps of 31 or 32 bytes
+        self.fw.limits[STORE_ID] = (128, 256)
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        script.commit()
+
+        # Assert
+        chunks = self.store_requests(MessageKind.CMD, 'storage.write_chunk')
+        self.assertEqual(7, len(chunks))
+        self.assertTrue(all(len(chunk) <= 128 for chunk in chunks))
+        self.assertEqual(b''.join(script._encoded), self.store.scripts[('deck:bcCam', 'full')])
+
+    def test_bridge_max_message_sets_the_chunk_size(self):
+        self.fw.max_message = 128
+        script = camera_script(stored(self.cam(), 'full'))
+        script.commit()
+        self.assertEqual(7, len(self.store_requests(MessageKind.CMD, 'storage.write_chunk')))
+
+    def test_begin_to_a_target_that_is_not_online(self):
+        # Fixture
+        script = camera_script(stored(self.cam(), 'full'))
+        self.fw.ready[CAM_ID] = False
+
+        # Test
+        with self.assertRaises(TargetOfflineError) as cm:
+            script.commit()
+
+        # Assert: no session to abort
+        self.assertEqual('deck:bcCam', cm.exception.target)
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertEqual(['storage.write_begin'], self.paths())
+
+    def test_begin_with_the_store_full(self):
+        # Fixture
+        self.store.budget = 600
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(StoreFullError):
+            script.commit()
+
+        # Assert
+        self.assertEqual(['storage.write_begin'], self.paths())
+        self.assertEqual({}, self.store.scripts)
+
+    def test_rejected_chunk_aborts_and_keeps_the_old_script(self):
+        # Fixture
+        self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE
+        self.store.fail['storage.write_chunk'] = (ApiserviceErrorCode.INVALID_VALUE, b'step too large for target')
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            script.commit()
+
+        # Assert
+        self.assertEqual('step too large for target', cm.exception.detail)
+        self.assertEqual(['storage.write_begin', 'storage.write_chunk', 'storage.write_abort'], self.paths())
+        self.assertEqual([self.store.token], self.args('storage.write_abort'))
+        abort = self.store_requests(MessageKind.CMD, 'storage.write_abort')[0]
+        self.assertEqual(ValueType.U8, decode_value(abort[_decode_path(abort, 2)[1]:]).type)
+        self.assertIsNone(self.store.session)
+        self.assertEqual(STEP_EXPOSURE, self.store.scripts[('deck:bcCam', 'full')])
+
+    def other_session(self, name='other', release_after=None):
+        """Open a write session of another client, ended after release_after seconds (never with None)"""
+        self.store.session = {'token': 200, 'key': ('deck:bcCam', name), 'size': 10, 'steps': b'', 'count': 0}
+        if release_after is not None:
+            def release():
+                time.sleep(release_after)
+                self.fw.run_on_thread(lambda: setattr(self.store, 'session', None))
+            threading.Thread(target=release, daemon=True).start()
+
+    def test_waits_for_another_clients_session(self):
+        # Fixture
+        self.other_session(release_after=0.3)
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        script.commit()
+
+        # Assert: begin is sent again until the other session ends
+        begins = len(self.store_requests(MessageKind.CMD, 'storage.write_begin'))
+        self.assertGreater(begins, 1)
+        self.assertEqual(['storage.write_begin'] * begins + ['storage.write_chunk'] * 3 + ['storage.write_commit'],
+                         self.paths())
+        self.assertEqual(626, len(self.store.scripts[('deck:bcCam', 'full')]))
+
+    def test_busy_until_the_timeout(self):
+        # Fixture
+        self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE
+        self.other_session()
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        start = time.monotonic()
+        with self.assertRaisesRegex(ApiserviceBusyError, 'still busy with another write.*nothing was written') as cm:
+            script.commit(timeout=0.5)
+
+        # Assert: the other session is untouched, and nothing more was sent
+        self.assertGreater(time.monotonic() - start, 0.35)
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertEqual({'storage.write_begin'}, set(self.paths()))
+        self.assertEqual(('deck:bcCam', 'other'), self.store.session['key'])
+        self.assertEqual(STEP_EXPOSURE, self.store.scripts[('deck:bcCam', 'full')])
+
+    def test_write_and_delete_of_the_script_being_written_wait(self):
+        # Fixture: another client writes the script 'a'
+        self.store.scripts[('deck:bcCam', 'b')] = STEP_EXPOSURE
+        self.other_session('a', release_after=0.3)
+
+        # Test
+        with stored(self.cam(), 'b') as script:
+            script.cmd('b')
+        other_script_written = ('deck:bcCam', 'b') in self.store.scripts and self.store.session is not None
+        with stored(self.cam(), 'a') as script:
+            script.cmd('a')
+        self.other_session('a', release_after=0.3)
+        self.sut.storage.delete('deck:bcCam', 'a')
+
+        # Assert: another script is written at once; the script being written waits
+        self.assertTrue(other_script_written)
+        self.assertNotIn(('deck:bcCam', 'a'), self.store.scripts)
+        self.assertGreater(len(self.writes()), 3)
+
+    def test_one_shot_write_busy_until_the_timeout(self):
+        self.other_session('a')
+        script = stored(self.cam(), 'a')
+        script.cmd('a')
+        with self.assertRaises(ApiserviceBusyError):
+            script.commit(timeout=0.3)
+        with self.assertRaises(ApiserviceBusyError):
+            self.sut.storage.delete('deck:bcCam', 'a', timeout=0.3)
+
+    def test_sessions_of_one_client_take_turns(self):
+        # Fixture
+        scripts = [camera_script(stored(self.cam(), name)) for name in ('one', 'two', 'three')]
+        errors = []
+
+        def commit(script):
+            try:
+                script.commit()
+            except Exception as e:  # noqa: B902
+                errors.append(e)
+
+        # Test
+        threads = [threading.Thread(target=commit, args=(script,)) for script in scripts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+
+        # Assert: no busy answer, and each session is whole before the next begins
+        self.assertEqual([], errors)
+        self.assertEqual(3, len(self.store_requests(MessageKind.CMD, 'storage.write_begin')))
+        session = ['storage.write_begin'] + ['storage.write_chunk'] * 3 + ['storage.write_commit']
+        self.assertEqual(session * 3, self.paths())
+        self.assertEqual(3, len(self.store.scripts))
+
+    def test_lock_wait_counts_in_the_timeout(self):
+        self.sut.storage._session_lock.acquire()
+        try:
+            with self.assertRaisesRegex(ApiserviceBusyError, 'Another write session of this client'):
+                camera_script(stored(self.cam(), 'full')).commit(timeout=0.2)
+        finally:
+            self.sut.storage._session_lock.release()
+        self.assertEqual([], self.paths())
+
+    def test_session_ended_before_the_commit(self):
+        # Fixture: the session times out on the Crazyflie (10 s idle) before the commit
+        script = camera_script(stored(self.cam(), 'full'))
+        original = self.store._storage_write_commit
+
+        def commit(request, arg):
+            self.store.session = None
+            return original(request, arg)
+        self.store._storage_write_commit = commit
+
+        # Test
+        with self.assertRaises(WriteSessionLostError):
+            script.commit()
+
+        # Assert
+        self.assertEqual({}, self.store.scripts)
+        self.assertEqual('storage.write_abort', self.paths()[-1])
+
+    def test_target_offline_at_the_commit(self):
+        # Fixture: the deck goes down during the session
+        def deck_down(request):
+            self.fw.ready[CAM_ID] = False
+        self.store.on_chunk = deck_down
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(TargetOfflineError):
+            script.commit()
+
+        # Assert: chunks are still taken, the commit is refused
+        self.assertEqual(3, len(self.store_requests(MessageKind.CMD, 'storage.write_chunk')))
+        self.assertEqual({}, self.store.scripts)
+
+    def test_crc_mismatch_at_the_commit(self):
+        # Fixture: a chunk is corrupted on its way (the store checks the CRC)
+        original = self.store._storage_write_chunk
+
+        def corrupt(request, arg):
+            return original(request, arg[:-1] + bytes((arg[-1] ^ 1,)))
+        self.store._storage_write_chunk = corrupt
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(EndpointError) as cm:
+            script.commit()
+
+        # Assert
+        self.assertEqual('crc mismatch', cm.exception.detail)
+        self.assertEqual({}, self.store.scripts)
+
+    def test_chunk_timeout_aborts(self):
+        # Fixture: the store never answers the second chunk
+        self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE
+        original = self.store._storage_write_chunk
+        chunks = []
+
+        def chunk(request, arg):
+            chunks.append(arg)
+            return HOLD if len(chunks) == 2 else original(request, arg)
+        self.store._storage_write_chunk = chunk
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(WriteInterruptedError) as cm:
+            script.commit(timeout=0.3)
+
+        # Assert: known not written
+        self.assertIsInstance(cm.exception.__cause__, ApiserviceTimeoutError)
+        self.assertNotIsInstance(cm.exception, ApiserviceTimeoutError)
+        self.assertRegex(str(cm.exception), 'nothing was written, the old script is kept')
+        self.assertEqual('storage.write_abort', self.paths()[-1])
+        self.assertIsNone(self.store.session)
+        self.assertEqual(STEP_EXPOSURE, self.store.scripts[('deck:bcCam', 'full')])
+
+    def test_commit_timeout_is_unknown_and_the_abort_does_not_undo_it(self):
+        # Fixture: the store applies the commit, but its answer is lost
+        self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE
+        original = self.store._storage_write_commit
+
+        def commit(request, arg):
+            original(request, arg)
+            return HOLD
+        self.store._storage_write_commit = commit
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with self.assertRaises(ApiserviceTimeoutError) as cm:
+            script.commit(timeout=0.5)
+
+        # Assert: outcome unknown to the client; the abort that follows is a no-op
+        self.assertNotIsInstance(cm.exception, WriteInterruptedError)
+        self.assertEqual('storage.write_abort', self.paths()[-1])
+        self.assertEqual(b''.join(script._encoded), self.store.scripts[('deck:bcCam', 'full')])
+
+    def test_begin_timeout_sends_no_abort(self):
+        self.store._storage_write_begin = lambda request, arg: HOLD
+        with self.assertRaises(WriteInterruptedError) as cm:
+            camera_script(stored(self.cam(), 'full')).commit(timeout=0.3)
+        self.assertIsInstance(cm.exception.__cause__, ApiserviceTimeoutError)
+        self.assertEqual(['storage.write_begin'], self.paths())
+
+    def test_interrupted_begin_sends_no_abort(self):
+        # Fixture: Ctrl-C while write_begin waits
+        original = ApiserviceEndpoint.cmd
+
+        def cmd(endpoint, path, *args, **kwargs):
+            if path == 'storage.write_begin':
+                raise KeyboardInterrupt
+            return original(endpoint, path, *args, **kwargs)
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        with mock.patch.object(ApiserviceEndpoint, 'cmd', cmd):
+            with self.assertRaises(KeyboardInterrupt):
+                script.commit()
+
+        # Assert
+        self.assertEqual([], self.paths())
+        self.assertFalse(self.sut.storage._session_lock.locked())
+
+    def test_disconnect_during_the_session(self):
+        # Fixture: the link drops while a chunk waits for its answer
+        self.store._storage_write_chunk = lambda request, arg: HOLD
+        script = camera_script(stored(self.cam(), 'full'))
+
+        def drop():
+            if wait_until(lambda: self.fw.held):
+                self.cf.connection_lost.call('radio://0/80/2M', 'lost')
+        threading.Thread(target=drop, daemon=True).start()
+
+        # Test: the abort cannot be sent; the commit was not, so nothing was written
+        with self.assertRaises(WriteInterruptedError) as cm:
+            script.commit()
+
+        # Assert
+        self.assertIsInstance(cm.exception.__cause__, ApiserviceDisconnectedError)
+        self.assertFalse(self.sut.storage._session_lock.locked())
+
+    def test_reconnect_to_smaller_limits_refuses_before_the_session(self):
+        cases = [
+            ('chunk', lambda: self.fw.limits.__setitem__(STORE_ID, (128, 256)),
+             r'Step 0 of deck:bcCam/big is 229 bytes, the store takes steps of at most 101'),
+            ('steps', lambda: setattr(self.store, 'max_steps', 1),
+             r'deck:bcCam/big has 2 steps, the store takes at most 1'),
+            ('size', lambda: setattr(self.store, 'max_script', 300),
+             r'deck:bcCam/big is 458 bytes, the store takes at most 300'),
+        ]
+        for label, shrink, message in cases:
+            with self.subTest(label):
+                # Fixture: recorded with 256-byte messages, then a new connection with smaller limits
+                script = stored(self.cam(), 'big')
+                script.set('a', 'x' * 222)  # 229 bytes
+                script.set('a', 'x' * 222)
+                self.cf.connection_lost.call('radio://0/80/2M', 'lost')
+                shrink()
+                self.fw.requests.clear()
+
+                # Test
+                with self.assertRaisesRegex(MessageTooLargeError, message):
+                    script.commit()
+
+                # Assert: no session was opened
+                self.assertEqual([], self.paths())
+                self.fw.limits[STORE_ID] = (256, 256)
+                self.store.max_steps = 40
+                self.store.max_script = 1024
+                self.cf.connection_lost.call('radio://0/80/2M', 'lost')
+
+    def test_disconnect_callback_during_a_commit_keeps_its_version(self):
+        # Fixture: the link thread clears the version (a disconnect callback)
+        # while the limits are read
+        handle = self.store.handle
+
+        def racing_handle(request):
+            if _decode_path(request, 2)[0] == 'storage.max_script':
+                self.sut.storage._disconnected()
+            return handle(request)
+        self.store.handle = racing_handle
+        script = camera_script(stored(self.cam(), 'full'))
+
+        # Test
+        script.commit()
+
+        # Assert: the limits were read for the version of their own connection, 0.2,
+        # not for the cleared one (which refused the script as too large for 0.1)
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'storage.max_steps')))
+        self.assertEqual(3, len(self.store_requests(MessageKind.CMD, 'storage.write_chunk')))
+
+    def test_begin_answering_a_bool(self):
+        self.store._storage_write_begin = lambda request, arg: value(request, encode_value(True))
+        with self.assertRaisesRegex(UnexpectedResponseError, 'storage.write_begin answered True'):
+            camera_script(stored(self.cam(), 'full')).commit()
+        self.assertEqual(['storage.write_begin'], self.paths())
+
+    def test_read_of_more_than_255_steps_raises(self):
+        # Fixture: a store that gives one more step on every page, whatever the step index
+        step = encode_step(build_cmd(0, 'b'))
+        self.store._storage_read = lambda request, arg: value(request, encode_value(struct.pack('<I', 1) + step))
+
+        # Test
+        with self.assertRaisesRegex(UnexpectedResponseError, 'more than 255 steps'):
+            self.sut.storage.read('deck:bcCam', 'many')
+
+        # Assert: the step index of a page is a u8
+        self.assertEqual(list(range(256)), [arg[-1] for arg in self.args('storage.read')])
+
+    def test_no_room_in_persistent_storage(self):
+        # Fixture: the budget has room, the persistent storage has not
+        self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE
+        self.store.persistent_room = 200
+        large = camera_script(stored(self.cam(), 'full'))
+        small = stored(self.cam(), 'small')
+        small.set('a', 'x' * 200)
+
+        for script, path in ((large, 'storage.write_begin'), (small, 'storage.write')):
+            with self.subTest(path):
+                self.fw.requests.clear()
+                self.assertGreater(self.sut.storage.free(), script.size)
+
+                # Test
+                with self.assertRaises(PersistentStorageFullError) as cm:
+                    script.commit()
+
+                # Assert
+                self.assertIsInstance(cm.exception, StoreFullError)
+                self.assertEqual(ApiserviceErrorCode.COMMAND_REJECTED, cm.exception.code)
+                self.assertEqual('not enough room in persistent storage', cm.exception.detail)
+                self.assertIsNone(cm.exception.__cause__)
+                self.assertEqual([path], self.paths())
+                self.assertEqual({('deck:bcCam', 'full'): STEP_EXPOSURE}, self.store.scripts)
+
+    def test_interrupted_commit_aborts(self):
+        # Fixture: Ctrl-C at the first chunk
+        script = camera_script(stored(self.cam(), 'full'))
+        with mock.patch.object(self.sut.storage, '_cmd_ok', side_effect=KeyboardInterrupt):
+            # Test
+            with self.assertRaises(KeyboardInterrupt):
+                script.commit()
+
+        # Assert
+        self.assertEqual(['storage.write_begin', 'storage.write_abort'], self.paths())
+        self.assertIsNone(self.store.session)
+
+    def test_begin_answering_no_token(self):
+        self.store._storage_write_begin = lambda request, arg: value(request, encode_value(0, ValueType.U8))
+        with self.assertRaisesRegex(UnexpectedResponseError, 'storage.write_begin answered 0'):
+            camera_script(stored(self.cam(), 'full')).commit()
+
+    def test_secrets_in_a_large_script(self):
+        # Fixture
+        script = camera_script(stored(self.cam(), 'wifi'))
+        script.set('wifi.password', 'hunter2', secret=True)
+        steps = b''.join(script._encoded)
+
+        # Test
+        script.commit()
+
+        # Assert: stored in clear, masked in the pages, dropped from the recorder
+        self.assertEqual(steps, self.store.scripts[('deck:bcCam', 'wifi')])
+        self.assertIn(b'hunter2', self.args('storage.write_chunk')[-1])
+        read = self.sut.storage.read(self.cam(), 'wifi')
+        self.assertEqual(Step(MessageKind.SET, 'wifi.password', None, True, None), read[-1])
+        self.assertEqual(script.steps, read)
+        with self.assertRaisesRegex(RuntimeError, 'dropped'):
+            script.commit()
+
+    def test_failed_session_keeps_the_secrets(self):
+        self.store.fail['storage.write_commit'] = (ApiserviceErrorCode.INTERNAL_ERROR, b'')
+        script = camera_script(stored(self.cam(), 'wifi'))
+        script.set('wifi.password', 'hunter2', secret=True)
+        with self.assertRaises(EndpointError):
+            script.commit()
+        self.assertEqual('hunter2', script.steps[-1].value)
+        del self.store.fail['storage.write_commit']
+        script.commit()
+        self.assertIn(('deck:bcCam', 'wifi'), self.store.scripts)
+
+    def test_read_of_a_small_script_is_one_page_and_an_empty_one(self):
+        self.store.scripts[('deck:bcCam', '')] = STEP_AUTO_EXPOSURE + STEP_EXPOSURE
+        self.assertEqual(2, len(self.sut.storage.read('deck:bcCam')))
+        self.assertEqual([0, 2], [arg[-1] for arg in self.args('storage.read')])
+
+    def test_read_of_an_unknown_script(self):
+        self.assertEqual([], self.sut.storage.read('deck:bcCam', 'nope'))
+        self.assertEqual(1, len(self.args('storage.read')))
+
+    def test_read_checks_the_crc_of_the_pages(self):
+        camera_script(stored(self.cam(), 'full')).commit()
+        self.store.crc_offset = 1
+        with self.assertRaisesRegex(UnexpectedResponseError, 'CRC'):
+            self.sut.storage.read('deck:bcCam', 'full')
+
+    def test_read_again_when_rewritten_between_pages(self):
+        # Fixture: another client rewrites the script while the second page is asked
+        camera_script(stored(self.cam(), 'full')).commit()
+        new = camera_script(StoredScript(self.sut.storage, self.cam(), 'full'), steps=10, size=400)
+
+        def rewrite(first):
+            if first > 0 and self.store.on_read is not None:
+                self.store.on_read = None
+                self.store.scripts[('deck:bcCam', 'full')] = b''.join(new._encoded)
+        self.store.on_read = rewrite
+
+        # Test
+        steps = self.sut.storage.read('deck:bcCam', 'full')
+
+        # Assert
+        self.assertEqual(new.steps, steps)
+        self.assertEqual(0, self.args('storage.read')[2][-1])
+
+    def test_read_rewritten_twice_raises(self):
+        # Fixture: the script changes between every two pages
+        camera_script(stored(self.cam(), 'full')).commit()
+        counter = [0]
+
+        def rewrite(first):
+            if first > 0:
+                counter[0] += 1
+                self.store.scripts[('deck:bcCam', 'full')] = STEP_EXPOSURE * (20 + counter[0] % 2)
+        self.store.on_read = rewrite
+
+        # Test
+        with self.assertRaisesRegex(UnexpectedResponseError, 'changed while it was being read, twice'):
+            self.sut.storage.read('deck:bcCam', 'full')
+
+    def test_reads_a_script_deleted_between_pages_as_empty(self):
+        camera_script(stored(self.cam(), 'full')).commit()
+
+        def delete(first):
+            if first > 0:
+                self.store.scripts.pop(('deck:bcCam', 'full'), None)
+        self.store.on_read = delete
+        self.assertEqual([], self.sut.storage.read('deck:bcCam', 'full'))
+
+    def test_large_script_on_a_0_1_store_is_refused_at_the_commit(self):
+        # Fixture: recorded with a 0.2 store; the next connection has a 0.1 one
+        script = camera_script(stored(self.cam(), 'full'))
+        self.cf.connection_lost.call('radio://0/80/2M', 'lost')
+        self.store.schema_modules = SCHEMA_0_1
+        self.fw.requests.clear()
+
+        # Test
+        with self.assertRaisesRegex(MessageTooLargeError, r'deck:bcCam/full is 661 bytes, at most 256: cf:stm32 '
+                                                          r'serves bitcraze.storage 0.1, which takes a script in one '
+                                                          r'request'):
+            script.commit()
+
+        # Assert
+        self.assertEqual([], self.paths())
+
+    def test_stored_setting_on_a_0_2_store(self):
+        self.cam().set('camera.exposure', 400, ValueType.U16, stored=True)
+        self.assertEqual(['storage.write'], self.paths())
 
 
 if __name__ == '__main__':

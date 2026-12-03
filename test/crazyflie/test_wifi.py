@@ -282,12 +282,12 @@ class ConnectTest(WifiTestBase):
         self.assertEqual(IPv4Address('192.168.1.5'), self.wifi.connect())
         self.assertNotIn(('cmd', 'wifi.disconnect'), self.endpoint.calls)
 
-    def test_failed_join_raises_with_reason_and_stops_the_deck(self):
+    def test_failed_join_raises_with_reason_and_does_not_stop_the_deck(self):
         self.fail_with(WifiFailReason.AUTHENTICATION_FAILED)
         with self.assertRaises(WifiConnectError) as ctx:
             self.wifi.connect()
         self.assertEqual(WifiFailReason.AUTHENTICATION_FAILED, ctx.exception.reason)
-        self.assertEqual(('cmd', 'wifi.disconnect'), self.endpoint.calls[-1])
+        self.assertNotIn(('cmd', 'wifi.disconnect'), self.endpoint.calls)
 
     def test_unknown_fail_reason_is_an_int(self):
         self.fail_with(42)
@@ -304,9 +304,8 @@ class ConnectTest(WifiTestBase):
         def disconnect():
             raise ApiserviceTimeoutError('link lost')
         self.endpoint.cmd_handlers['wifi.disconnect'] = disconnect
-        self.fail_with(WifiFailReason.AP_NOT_FOUND)
-        with self.assertRaises(WifiConnectError):
-            self.wifi.connect()
+        with self.assertRaises(TimeoutError):
+            self.wifi.connect(timeout=0.05)
 
     def test_rejected_connect_is_raised_without_stop(self):
         def connect():

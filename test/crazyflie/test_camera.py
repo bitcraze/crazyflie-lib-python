@@ -332,7 +332,8 @@ class ColorMatrixTest(CameraTestBase):
 
     def test_set_encodes(self):
         self.camera.color_matrix.set([list(row) for row in MATRIX])
-        self.endpoint.set.assert_called_once_with('camera.color_matrix', MATRIX_BYTES, ValueType.BYTES, None)
+        self.endpoint.set.assert_called_once_with('camera.color_matrix', MATRIX_BYTES, ValueType.BYTES, None,
+                                                  stored=False)
 
     def test_wrong_length_is_malformed(self):
         self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES[:-2])
@@ -358,7 +359,7 @@ class GammaTest(CameraTestBase):
 
     def test_set_encodes(self):
         self.camera.gamma.set(list(GAMMA))
-        self.endpoint.set.assert_called_once_with('camera.gamma', bytes(GAMMA), ValueType.BYTES, None)
+        self.endpoint.set.assert_called_once_with('camera.gamma', bytes(GAMMA), ValueType.BYTES, None, stored=False)
 
     def test_wrong_length_is_malformed(self):
         self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA[:-1]))
@@ -382,7 +383,8 @@ class LensShadingGainsTest(CameraTestBase):
 
     def test_set_encodes(self):
         self.camera.lens_shading_gains.set(LENS)
-        self.endpoint.set.assert_called_once_with('camera.lens_shading_gains', LENS_BYTES, ValueType.BYTES, None)
+        self.endpoint.set.assert_called_once_with('camera.lens_shading_gains', LENS_BYTES, ValueType.BYTES, None,
+                                                  stored=False)
 
     def test_replace(self):
         self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)

@@ -30,6 +30,12 @@ import threading
 import time
 import unittest
 import zlib
+from test.crazyflie.test_apiservice import ApiserviceTestBase
+from test.crazyflie.test_apiservice import error
+from test.crazyflie.test_apiservice import HOLD
+from test.crazyflie.test_apiservice import ok
+from test.crazyflie.test_apiservice import value
+from test.crazyflie.test_apiservice import wait_until
 from unittest import mock
 
 from cflib.crazyflie.apiservice import ApiserviceBusyError
@@ -78,12 +84,6 @@ from cflib.crazyflie.apiservice_storage import StoreVersionError
 from cflib.crazyflie.apiservice_storage import TargetOfflineError
 from cflib.crazyflie.apiservice_storage import WriteInterruptedError
 from cflib.crazyflie.apiservice_storage import WriteSessionLostError
-from test.crazyflie.test_apiservice import ApiserviceTestBase
-from test.crazyflie.test_apiservice import error
-from test.crazyflie.test_apiservice import HOLD
-from test.crazyflie.test_apiservice import ok
-from test.crazyflie.test_apiservice import value
-from test.crazyflie.test_apiservice import wait_until
 
 STORE_ID = 0
 CAM_ID = 1
@@ -667,10 +667,10 @@ class StoredScriptTest(StorageTestBase):
 
     def test_names(self):
         cam = self.cam()
-        for name in ('', 'a', 'my_settings', 'camera.exposure', 'x' * 31):
+        for name in ('', 'a', 'my_settings', 'camera.exposure', 'x' * 40):
             with self.subTest(name=name):
                 self.assertEqual(name, stored(cam, name).name)
-        for name in ('My', 'a-b', 'x' * 32, 'é', 'a:b'):
+        for name in ('My', 'a-b', 'x' * 41, 'é', 'a:b'):
             with self.subTest(name=name):
                 with self.assertRaises(ValueError):
                     stored(cam, name)
@@ -745,21 +745,21 @@ class StoredScriptTest(StorageTestBase):
     def test_long_name_leaves_less_room_in_the_bridge_message(self):
         # Fixture: a step of 7 + 193 = 200 bytes fits max_script, and the
         # storage.write request is 18 + script ID + 200 bytes: 231 with the
-        # default script ID (13 bytes), 262 with a 31-byte name (44 bytes)
+        # default script ID (13 bytes), 271 with a 40-byte name (53 bytes)
         self.store.max_script = 255
         self.assertEqual(256, self.fw.max_message)
-        long_name = 'x' * 31
+        long_name = 'x' * 40
 
         # Test
         stored(self.cam()).set('a', 'x' * 193)
         with self.assertRaisesRegex(MessageTooLargeError,
-                                    r'storage.write request 262 bytes, at most 256; the script ID \(target and '
-                                    r'name\) takes 44 of them, so a shorter name'):
+                                    r'storage.write request 271 bytes, at most 256; the script ID \(target and '
+                                    r'name\) takes 53 of them, so a shorter name'):
             stored(self.cam(), long_name).set('a', 'x' * 193)
 
         # Assert: what fits max_message with the long name is recorded
         script = stored(self.cam(), long_name)
-        script.set('a', 'x' * 187)  # 18 + 44 + 7 + 187 = 256
+        script.set('a', 'x' * 178)  # 18 + 53 + 7 + 178 = 256
         script.commit()
         self.assertEqual(1, len(self.writes()))
         self.assertIn(('deck:bcCam', long_name), self.store.scripts)
@@ -1389,12 +1389,13 @@ class SingleSettingTest(StorageTestBase):
         return [r for e, r in self.fw.requests if e == CAM_ID]
 
     def test_path_script_name_is_the_path(self):
-        for path in ('camera.exposure', 'camera.auto_exposure', 'wifi.ssid', 'a', 'x' * 31):
+        for path in ('camera.exposure', 'camera.auto_exposure', 'wifi.ssid', 'a', 'x' * 40):
             with self.subTest(path=path):
                 self.assertEqual(path, path_script_name(path))
 
     def test_path_outside_the_name_rules(self):
-        cases = [('x' * 32, 'is 32 bytes, at most 31'), ('Camera.exposure', 'can only hold a-z, 0-9, _ and .'),
+        cases = [('x' * 41, 'the path is 41 characters, the limit is 40'),
+                 ('Camera.exposure', "the path can only hold a-z, 0-9, '_' and '.'"),
                  ('a b', 'can only hold'), ('a:b', 'can only hold'), ('', ''), ('a\tb', ''), ('déck', '')]
         for path, rule in cases:
             with self.subTest(path=path):
@@ -1402,12 +1403,14 @@ class SingleSettingTest(StorageTestBase):
                     path_script_name(path)
 
     def test_path_too_long_is_refused_before_the_live_set(self):
-        path = 'camera.' + 'x' * 25  # 32 bytes
+        path = 'camera.' + 'x' * 34  # 41 bytes
 
         # Test
-        with self.assertRaisesRegex(ValueError, 'stored=True.*named with the path.*at most 31.*stored\\(\\)'):
+        with self.assertRaisesRegex(ValueError, 'Cannot store .* with stored=True: the path is 41 characters, '
+                                                'the limit is 40. Store it in a named script with stored\\(\\) '
+                                                'instead.'):
             self.cam().set(path, 400, ValueType.U16, stored=True)
-        with self.assertRaisesRegex(ValueError, 'at most 31'):
+        with self.assertRaisesRegex(ValueError, 'the limit is 40'):
             self.cam().unstore(path)
 
         # Assert: nothing applied, nothing stored

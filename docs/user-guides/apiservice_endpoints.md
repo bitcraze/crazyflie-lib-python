@@ -16,9 +16,9 @@ It prints the endpoints and reads or writes a path on one of them.
 [examples/apiservice/apiservice_notify.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_notify.py)
 prints the changes an endpoint reports, see [Change notifications](#change-notifications).
 [examples/apiservice/stored_camera_settings.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/stored_camera_settings.py)
-stores Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
+stores WiFi Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
 [examples/apiservice/wifi_connect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_connect.py)
-connects the camera deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
+connects the WiFi Camera Deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
 and enter its password, sends the credentials to the deck, joins the network and prints the IP settings.
 [examples/apiservice/wifi_disconnect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_disconnect.py)
 makes the deck leave the network.
@@ -140,7 +140,7 @@ cam.set_notify(True)
 
 A deck forgets its settings when it powers down. *API storage* keeps them in the Crazyflie instead: a *script* of
 `set()` and `cmd()` steps for one endpoint, saved in the Crazyflie's EEPROM. The Crazyflie runs an endpoint's
-scripts each time that endpoint comes up, for example when the Camera Deck has booted, so the deck gets its
+scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
 of a connection checks that `cf:stm32` serves `bitcraze.storage` with major version 0 (any minor version), under
@@ -187,7 +187,7 @@ with stored(cam, 'fixed_exposure') as script:
   `storage.delete()` and `unstore()` do not need the deck, so the scripts of a deck that is no longer attached can be
   deleted, with `storage.delete()` and its path. Reading, listing and running scripts also work at any time.
 * Each endpoint has a default script, named `''`, and can have named ones. Names use `a-z`, `0-9`, `_` and `.`,
-  at most 31 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
+  at most 40 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
   names. An endpoint's scripts run in alphabetical order of their names (byte order), the default script first.
 * `stored(endpoint, name='')` takes an `ApiserviceEndpoint`. Its path must be at most 27 printable ASCII
   characters, and it cannot be `cf:stm32`, the store itself: `stored()` raises `ValueError`.
@@ -201,19 +201,19 @@ repeat**, such as setting a value, not commands that start or toggle something.
 
 **Settings that depend on each other belong in one script.** Inside a script, the steps run in the order they were
 recorded, and a failed step skips the rest of the script. Between scripts, the only order is the alphabetical order
-of their names. For example, the Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
+of their names. For example, the WiFi Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
 turning auto exposure off and setting the exposure go in one `stored()` script, as above. Stored as two single
 settings (below), they would run in the right order only because `camera.auto_exposure` happens to sort before
 `camera.exposure`, and the exposure would still be sent when turning auto exposure off had failed.
 
 Sizes are checked as each step is recorded, so a step that does not fit raises `MessageTooLargeError` at the line
-that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the Camera Deck),
-and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
+that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the WiFi Camera
+Deck), and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
 limits depend on the version of `bitcraze.storage` that the firmware serves (`cf.apiservice.storage.version`, read
 by the first storage call of a connection):
 
 * **0.2 and later**: `max_script` is 1024 bytes of steps by default, and a script has at most `max_steps` steps
-  (40 by default). The full Camera Deck settings, 20 steps and about 630 bytes, fit. A script that fits one
+  (40 by default). The full WiFi Camera Deck settings, 20 steps and about 630 bytes, fit. A script that fits one
   `storage.write` request (below) is written with it. A larger one is written in a *write session* of several
   requests: a begin, chunks of whole steps, and a commit. The old script stays stored, and is still the one run
   when the deck comes up, until the last request of the session replaces it. Each chunk must fit the bridge's
@@ -229,7 +229,7 @@ by the first storage call of a connection):
   counts**: with a long target path and a long name, a script has slightly less room than `max_script`.
 
 Some limits are firmware configuration or validation rules, and a later firmware may raise them: the name length
-(31) and target path length (27), `max_script`, `max_steps`, `max_message`, the store's byte budget and its number
+(40) and target path length (27), `max_script`, `max_steps`, `max_message`, the store's byte budget and its number
 of scripts.
 cflib checks the name and path rules itself when recording, and reads the others from the Crazyflie. What the store
 answers is decoded whatever the name and path lengths, so `scripts()` still lists scripts that a newer firmware
@@ -262,7 +262,7 @@ cam.unstore('camera.exposure')                                  # stop setting i
 * The script is named with the path itself: `camera.exposure` is stored as the script `camera.exposure`
   (`path_script_name()` in `cflib.crazyflie.apiservice_storage` gives it). Storing the same path again replaces
   its script, and `unstore()` deletes it (not an error when there is none).
-* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 31 characters. A path
+* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 40 characters. A path
   outside them cannot use the shortcut: `set(..., stored=True)` and `unstore()` raise `ValueError`, naming the
   rule, before anything is sent. Record such a setting with `stored()` under a name instead.
 * A script recorded with `stored()` under a name equal to a path is the one the shortcut for that path replaces
@@ -323,7 +323,7 @@ milliseconds. An endpoint that answers *busy* gets the step again, unchanged, ev
 
 * a step that is busy for a while and then succeeds adds up to about 3 s;
 * a step answered busy throughout fails after about 3.0 s;
-* only when the last send gets no answer does a step take longer: about 4.1 s on the Camera Deck (its link times
+* only when the last send gets no answer does a step take longer: about 4.1 s on the WiFi Camera Deck (its link times
   out after 1 s), or about 8.1 s when the store's 5 s step guard ends it;
 * the first failed step stops its script, so a script takes at most one such failure.
 
@@ -419,7 +419,7 @@ say which one.
 
 ## WiFi
 
-`cf.wifi` configures the WiFi of a deck, such as the Camera Deck, on top of `cf.apiservice`. Each call runs the whole
+`cf.wifi` configures the WiFi of a deck, such as the WiFi Camera Deck, on top of `cf.apiservice`. Each call runs the whole
 exchange with the deck and returns the result, so a script does not use paths or encodings.
 
 ```python

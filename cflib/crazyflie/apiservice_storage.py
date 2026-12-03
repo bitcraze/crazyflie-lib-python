@@ -24,7 +24,7 @@
 """
 API storage (cf.apiservice.storage): scripts of SET and CMD steps that the
 Crazyflie keeps in its EEPROM and replays to an endpoint each time that
-endpoint comes up, for example the Camera Deck settings after a power cycle.
+endpoint comes up, for example the WiFi Camera Deck settings after a power cycle.
 
 The store is the endpoint cf:stm32 (contract bitcraze.storage). A script is
 recorded on the client with stored(), then written by commit():
@@ -79,6 +79,7 @@ from .apiservice_codec import decode_script_list
 from .apiservice_codec import decode_step
 from .apiservice_codec import encode_script_id
 from .apiservice_codec import encode_step
+from .apiservice_codec import MAX_SCRIPT_NAME
 from .apiservice_codec import NO_ARG
 from .apiservice_codec import script_id_of
 from .apiservice_codec import Step
@@ -111,7 +112,7 @@ STORE_MAJOR = 0
 # step answered busy is sent again unchanged every 100 ms, and never later
 # than 3 s after its first send, so a busy step adds up to about 3 s: one
 # answered busy throughout fails after about 3.0 s. Only when its last send
-# gets no answer does it take longer: about 4.1 s on the Camera Deck (1 s
+# gets no answer does it take longer: about 4.1 s on the WiFi Camera Deck (1 s
 # link timeout), or about 8.1 s when the store's 5 s step guard ends it. The
 # first failed step stops its script.
 #
@@ -456,21 +457,22 @@ def path_script_name(path):
     """The script name that set(..., stored=True) uses for path: the path itself.
 
     The path must therefore also be a script name: a-z, 0-9, _ and ., at most
-    31 bytes. Otherwise ValueError names the rule it breaks, and the setting
-    cannot use the shortcut: record it with stored() under a name instead.
-    A script recorded with stored() under a name equal to a path is the one
-    the shortcut for that path replaces, and unstore() deletes.
+    MAX_SCRIPT_NAME (40) bytes. Otherwise ValueError names the rule it breaks,
+    and the setting cannot use the shortcut: record it with stored() under a
+    name instead. A script recorded with stored() under a name equal to a
+    path is the one the shortcut for that path replaces, and unstore() deletes.
     """
     check_step_path(path)
-    try:
-        check_script_name(path)
-    except ValueError as e:
-        error = e
+    if len(path) > MAX_SCRIPT_NAME:
+        rule = 'the path is {} characters, the limit is {}'.format(len(path), MAX_SCRIPT_NAME)
     else:
-        return path
-    # Raised outside the except block, so that it does not chain the original
-    raise ValueError('{!r} cannot be stored with stored=True, since its script is named with the path ({}); record '
-                     'it with stored() under a name instead'.format(path, error))
+        try:
+            check_script_name(path)
+            return path
+        except ValueError:
+            rule = "the path can only hold a-z, 0-9, '_' and '.'"
+    raise ValueError('Cannot store {!r} with stored=True: {}. Store it in a named script with stored() '
+                     'instead.'.format(path, rule))
 
 
 def stored(endpoint, name=''):
@@ -496,7 +498,7 @@ class StoredScript:
     The target cannot be cf:stm32, the store itself (ValueError).
 
     name is '' for the target's default script, or a-z, 0-9, _ and ., at
-    most 31 bytes (ValueError otherwise). Scripts of one target replay in
+    most 40 bytes (ValueError otherwise). Scripts of one target replay in
     byte order of their names, the default script first.
 
     The first recorded step reads the size limits, once: the target

@@ -344,7 +344,7 @@ class ApiserviceEndpoint:
         the path as script name (path_script_name()), replacing an earlier
         one, and then the SET is sent again, since a replay running in the
         store could have set the old stored value in between. The path must
-        be a valid script name (a-z, 0-9, _ and ., at most 31 bytes) and the
+        be a valid script name (a-z, 0-9, _ and ., at most 40 bytes) and the
         step must fit the store's limits, both checked before the first SET
         is sent (ValueError, MessageTooLargeError); a failed SET stores
         nothing. When the store refuses the script, SettingNotStoredError is

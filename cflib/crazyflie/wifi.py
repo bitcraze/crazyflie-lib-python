@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-WiFi of a deck (cf.wifi), such as the camera deck.
+WiFi of a deck (cf.wifi), such as the WiFi Camera Deck.
 
 Scans for access points, stores the network to join on the deck, joins it and
 leaves it. Each call runs the whole exchange with the deck through
@@ -52,6 +52,7 @@ from .apiservice import ApiserviceError
 from .apiservice import ApiserviceErrorCode
 from .apiservice import EndpointError
 from .apiservice import ValueType
+from .camera import ENDPOINT_PATH as CAMERA_ENDPOINT_PATH
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'WifiAuth', 'WifiError',
@@ -61,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 # The API Service endpoints that serve the wifi.* paths. A new deck with WiFi
 # is added here.
-WIFI_ENDPOINTS = ('deck:bcCam',)
+WIFI_ENDPOINTS = (CAMERA_ENDPOINT_PATH,)
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5

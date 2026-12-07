@@ -490,20 +490,22 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
 |--------|---------|-------------|
 | `scan(timeout=15)` | `list[AccessPoint]` | Scan and return the access points found, strongest first. |
 | `set_credentials(ssid, password)` | `None` | Store the network to join on the deck. `ssid` is `bytes`, or a `str` that is encoded as UTF-8, 1 to 32 bytes. `password` is 8 to 63 characters, or empty for an open network. |
-| `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. |
+| `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. The deck joins as a station and gets its address with DHCP, its default modes. |
 | `disconnect()` | `None` | Leave the network. |
-| `state()` | `WifiState` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `GOT_IP` or `FAILED`. |
-| `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns`, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
+| `state()` | `WifiState` | State of the WiFi link: `DISCONNECTED`, `CONNECTING`, `CONNECTED` or `FAILED`. Whether the deck has an address is not part of it. |
+| `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns` in use, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
 
 `AccessPoint` holds `ssid` (`bytes`, empty for a hidden network, since an SSID is not guaranteed to be UTF-8), `rssi`
 in dBm, `channel`, `auth` (a `WifiAuth`) and `bssid` (6 `bytes`).
 
 The deck keeps the credentials in RAM only, so they are set again after the deck is powered on. It never returns the
-password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`. When `connect()`
-fails, or times out, it therefore stops the deck with `disconnect()` before it raises.
+password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`, also when
+`connect()` raises `WifiConnectError`. When `connect()` times out, it stops the deck with `disconnect()` before it
+raises.
 
 `cf.wifi` finds the deck the first time it is used on a connection: the one endpoint that serves the contract
-`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The contract is
+`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The address of the deck
+comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@0.1`) on the same endpoint. Both contracts are
 trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
 `TrustedLinkRequiredError` over the radio. `state()` and `ip_info()` work over any link.
 
@@ -511,9 +513,9 @@ The errors, in `cflib.crazyflie.wifi`:
 
 | Exception | When |
 |-----------|------|
-| `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `NO_IP_ADDRESS` or `OTHER`. |
+| `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `AP_START_FAILED` or `OTHER`. |
 | `WifiScanError` | The deck reported a failed scan. |
-| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`. |
+| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`, or that endpoint does not serve `bitcraze.network@0.1`. |
 | `TimeoutError` | The scan or the join did not finish in time. |
 
 They derive from `WifiError`, except `TimeoutError`. The errors of `cf.apiservice` are raised as they are, for example

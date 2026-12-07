@@ -36,9 +36,12 @@ cf.apiservice and returns the result.
         ip = wifi.connect()
 
 The deck is the API Service endpoint that serves the WIFI_CONTRACT contract,
-whatever the namespace it mounts it at. The contract is trusted-write: the
-calls that change something (all but state() and ip_info()) need a USB
-connection, and raise TrustedLinkRequiredError over the radio.
+whatever the namespace it mounts it at. Its address on the network comes from
+the NETWORK_CONTRACT contract of the same endpoint. connect() uses the deck's
+default modes: a station that gets its address with DHCP. Both contracts are
+trusted-write: the calls that change something (all but state() and
+ip_info()) need a USB connection, and raise TrustedLinkRequiredError over the
+radio.
 """
 import logging
 import time
@@ -59,12 +62,13 @@ from .apiservice import ValueType
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'WifiAuth', 'WifiError',
-           'WifiConnectError', 'WifiScanError', 'WifiNotAvailableError', 'WIFI_CONTRACT']
+           'WifiConnectError', 'WifiScanError', 'WifiNotAvailableError', 'WIFI_CONTRACT', 'NETWORK_CONTRACT']
 
 logger = logging.getLogger(__name__)
 
-# The contract this module speaks
+# The contracts this module speaks
 WIFI_CONTRACT = 'bitcraze.wifi@0.1'
+NETWORK_CONTRACT = 'bitcraze.network@0.1'
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5
@@ -75,22 +79,28 @@ _SCAN_STATE_SCANNING = 1
 _SCAN_STATE_DONE = 2
 _SCAN_STATE_FAILED = 3
 
+# network ipv4.state when the deck has an address
+_IPV4_STATE_UP = 2
+
 
 class WifiState(IntEnum):
-    """Connection state of the deck, the values of wifi.state"""
+    """State of the WiFi link of the deck, the values of state in bitcraze.wifi.
+
+    DISCONNECTED is the contract's idle. Whether the deck has an address is
+    not part of it: see ip_info().
+    """
     DISCONNECTED = 0
     CONNECTING = 1
     CONNECTED = 2
-    GOT_IP = 3
-    FAILED = 4
+    FAILED = 3
 
 
 class WifiFailReason(IntEnum):
-    """Why the last join failed, the values of wifi.fail_reason"""
+    """Why the link last failed, the values of fail_reason in bitcraze.wifi"""
     NONE = 0
     AP_NOT_FOUND = 1
     AUTHENTICATION_FAILED = 2
-    NO_IP_ADDRESS = 3
+    AP_START_FAILED = 3
     OTHER = 4
 
 
@@ -120,7 +130,7 @@ class AccessPoint(NamedTuple):
 
 
 class IpInfo(NamedTuple):
-    """IPv4 settings of the deck, each 0.0.0.0 without one"""
+    """IPv4 settings of the deck in use, from bitcraze.network, each 0.0.0.0 without one"""
     ip: IPv4Address
     netmask: IPv4Address
     gateway: IPv4Address
@@ -132,7 +142,8 @@ class WifiError(Exception):
 
 
 class WifiNotAvailableError(WifiError):
-    """No endpoint, or more than one, serves WIFI_CONTRACT on the connection"""
+    """No endpoint, or more than one, serves WIFI_CONTRACT on the connection, or
+    the endpoint that serves it does not serve NETWORK_CONTRACT"""
 
 
 class WifiScanError(WifiError):
@@ -178,6 +189,7 @@ class Wifi:
         self._cf = crazyflie
         self._lock = Lock()
         self._binding_cache = None
+        self._network_cache = None
         self._cf.disconnected.add_callback(self._disconnected)
         self._cf.connection_lost.add_callback(self._disconnected)
 
@@ -202,7 +214,11 @@ class Wifi:
                         raise
                 time.sleep(RETRY_INTERVAL)
 
-        state = self._wait(wifi, 'scan_state', lambda s: s != _SCAN_STATE_SCANNING, start, deadline,
+        def scan_done():
+            state = wifi.get('scan_state')
+            return None if state == _SCAN_STATE_SCANNING else state
+
+        state = self._wait([(wifi, 'scan_state')], scan_done, start, deadline,
                            'The scan did not finish within {} s'.format(timeout))
         if state == _SCAN_STATE_FAILED:
             raise WifiScanError('The scan failed on the deck')
@@ -236,17 +252,27 @@ class Wifi:
         raised.
         """
         wifi = self._binding()
+        network = self._network()
         deadline = time.monotonic() + timeout
-        done = (WifiState.GOT_IP, WifiState.FAILED)
+
+        def joined():
+            # The link comes up first, then the network gets its address
+            state = wifi.get('state')
+            if state == WifiState.FAILED:
+                return state
+            if state == WifiState.CONNECTED and network.get('ipv4.state') == _IPV4_STATE_UP:
+                return state
+            return None
+
         try:
-            state = self._wait(wifi, 'state', lambda s: s in done, lambda: wifi.cmd('connect'),
+            state = self._wait([(wifi, 'state'), (network, 'ipv4.state')], joined, lambda: wifi.cmd('connect'),
                                deadline, 'No IP address within {} s'.format(timeout))
         except TimeoutError:
             self._stop(wifi)
             raise
         if state == WifiState.FAILED:
             raise WifiConnectError(_enum_or_int(WifiFailReason, wifi.get('fail_reason')))
-        return IPv4Address(wifi.get('ip'))
+        return IPv4Address(network.get('ipv4.address'))
 
     def disconnect(self) -> None:
         """Leave the network. The deck stops rejoining it."""
@@ -258,9 +284,13 @@ class Wifi:
 
     def ip_info(self) -> IpInfo:
         """The current IP address, netmask, gateway and DNS server"""
-        wifi = self._binding()
-        return IpInfo(*(IPv4Address(wifi.get(path))
-                        for path in ('ip', 'netmask', 'gateway', 'dns')))
+        network = self._network()
+        prefix_len = network.get('ipv4.prefix_len')
+        if not 0 <= prefix_len <= 32:
+            raise WifiError('Malformed prefix length {}'.format(prefix_len))
+        netmask = IPv4Address((0xffffffff << (32 - prefix_len)) & 0xffffffff)
+        return IpInfo(IPv4Address(network.get('ipv4.address')), netmask,
+                      IPv4Address(network.get('ipv4.gateway')), IPv4Address(network.get('ipv4.dns')))
 
     def _binding(self):
         """The ContractBinding of WIFI_CONTRACT on this connection, looked up on first use"""
@@ -278,40 +308,62 @@ class Wifi:
         logger.info('WiFi: %r', binding)
         return binding
 
+    def _network(self):
+        """The ContractBinding of NETWORK_CONTRACT on the endpoint of WIFI_CONTRACT, looked up on first use"""
+        with self._lock:
+            if self._network_cache is not None:
+                return self._network_cache
+        endpoint = self._binding().endpoint
+        try:
+            binding = endpoint.contract(NETWORK_CONTRACT)
+        except ContractNotFoundError as e:
+            raise WifiNotAvailableError(str(e)) from e
+        except AmbiguousContractError as e:
+            raise WifiNotAvailableError(str(e)) from e
+        with self._lock:
+            self._network_cache = binding
+        logger.info('Network: %r', binding)
+        return binding
+
     def _disconnected(self, *args):
         with self._lock:
             self._binding_cache = None
+            self._network_cache = None
 
     @staticmethod
-    def _wait(wifi, path, is_done, start, deadline, timeout_message):
-        """Run start(), then wait until is_done(value of path), and return the value.
+    def _wait(watched, poll, start, deadline, timeout_message):
+        """Run start(), then wait until poll() returns something else than None, and return it.
 
-        Waits for a notification of path, and polls it in case the
+        watched is a list of (binding, path). poll() runs again on a
+        notification of one of them, and every POLL_INTERVAL in case a
         notification is lost or the Crazyflie cannot forward notifications.
         """
         changed = Event()
-
-        def on_change(changed_path, value):
-            if changed_path == path:
-                changed.set()
-
-        wifi.notified.add_callback(on_change)
+        callbacks = []
+        for binding, path in watched:
+            def on_change(changed_path, value, path=path):
+                if changed_path == path:
+                    changed.set()
+            binding.notified.add_callback(on_change)
+            callbacks.append((binding, on_change))
         try:
-            try:
-                wifi.set_notify(True)
-            except ApiserviceError:
-                pass  # No notifications: polling only
+            for binding in {id(binding): binding for binding, _ in watched}.values():
+                try:
+                    binding.set_notify(True)
+                except ApiserviceError:
+                    pass  # No notifications: polling only
             start()
             while True:
                 changed.clear()
-                value = wifi.get(path)
-                if is_done(value):
-                    return value
+                result = poll()
+                if result is not None:
+                    return result
                 if time.monotonic() >= deadline:
                     raise TimeoutError(timeout_message)
                 changed.wait(max(0.0, min(POLL_INTERVAL, deadline - time.monotonic())))
         finally:
-            wifi.notified.remove_callback(on_change)
+            for binding, on_change in callbacks:
+                binding.notified.remove_callback(on_change)
 
     @staticmethod
     def _stop(wifi):

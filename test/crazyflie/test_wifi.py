@@ -59,29 +59,32 @@ def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID):
 
 
 WIFI_MODULE = SchemaModule('wifi', 'bitcraze.wifi', 0, 1, 1)
+NETWORK_MODULE = SchemaModule('network', 'bitcraze.network', 0, 1, 1)
 
 
 class FakeEndpoint:
-    """The wifi.* paths of a deck. Commands run handlers that tests may replace.
+    """The wifi.* and network.* paths of a deck. Commands run handlers that tests may replace.
 
-    notified is the Caller of the wifi namespace: its paths are relative.
+    callers holds the Caller of each namespace, whose paths are relative;
+    notified is the one of wifi.
     """
 
-    def __init__(self, path='deck:bcCam', modules=(WIFI_MODULE,)):
+    def __init__(self, path='deck:bcCam', modules=(WIFI_MODULE, NETWORK_MODULE)):
         self.path = path
         self.modules = list(modules)
         self._apiservice = self
-        self.notified = Caller()
+        self.callers = {}
         self.notify_supported = True
         self.values = {
             'wifi.state': WifiState.DISCONNECTED,
             'wifi.fail_reason': WifiFailReason.NONE,
             'wifi.scan_state': 0,
             'wifi.scan_count': 0,
-            'wifi.ip': bytes(4),
-            'wifi.netmask': bytes(4),
-            'wifi.gateway': bytes(4),
-            'wifi.dns': bytes(4),
+            'network.ipv4.state': 0,
+            'network.ipv4.address': bytes(4),
+            'network.ipv4.prefix_len': 0,
+            'network.ipv4.gateway': bytes(4),
+            'network.ipv4.dns': bytes(4),
         }
         self.scan_results = []
         self.calls = []
@@ -95,6 +98,19 @@ class FakeEndpoint:
             'wifi.connect': self._connect,
             'wifi.disconnect': self._disconnect,
         }
+
+    @property
+    def notified(self):
+        return self._namespace_caller(self.path, 'wifi')
+
+    def contract(self, contract, timeout=None):
+        spec = parse_contract_spec(contract)
+        found = [ContractBinding(self, module) for module in self.modules if module.satisfies(spec)]
+        if not found:
+            raise ContractNotFoundError(spec)
+        if len(found) > 1:
+            raise AmbiguousContractError(spec, found)
+        return found[0]
 
     def set_notify(self, enabled, timeout=None):
         if not self.notify_supported:
@@ -111,7 +127,7 @@ class FakeEndpoint:
         self.sets.append((path, value, value_type))
 
     def _namespace_caller(self, endpoint_path, namespace):
-        return self.notified
+        return self.callers.setdefault(namespace, Caller())
 
     def cmd(self, path, arg=None, arg_type=None, timeout=None):
         self.calls.append(('cmd', path))
@@ -124,9 +140,16 @@ class FakeEndpoint:
     def _connect(self):
         self.values['wifi.state'] = WifiState.CONNECTING
         self.values['wifi.fail_reason'] = WifiFailReason.NONE
+        self.values['network.ipv4.state'] = 0
 
     def _disconnect(self):
         self.values['wifi.state'] = WifiState.DISCONNECTED
+        self.values['network.ipv4.state'] = 0
+
+    def network_up(self, address=bytes((192, 168, 1, 5))):
+        self.values['network.ipv4.address'] = address
+        self.values['network.ipv4.state'] = 2
+        self.callers.setdefault('network', Caller()).call('ipv4.state', 2)
 
     def finish_scan(self, results, state=2):
         self.scan_results = results
@@ -208,6 +231,27 @@ class EndpointLookupTest(WifiTestBase):
         self.cf.apiservice.endpoints_list[0].modules = [WIFI_MODULE]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
+
+    def test_network_is_the_one_of_the_wifi_endpoint(self):
+        self.endpoint.modules = [WIFI_MODULE]
+        self.cf.apiservice.endpoints_list[0].modules = [NETWORK_MODULE]
+        with self.assertRaises(WifiNotAvailableError):
+            self.wifi.ip_info()
+
+    def test_network_paths_are_under_its_namespace(self):
+        self.endpoint.modules = [WIFI_MODULE, SchemaModule('net0', 'bitcraze.network', 0, 1, 1)]
+        for path in ('address', 'prefix_len', 'gateway', 'dns'):
+            self.endpoint.values['net0.ipv4.' + path] = self.endpoint.values['network.ipv4.' + path]
+        self.wifi.ip_info()
+        self.assertIn(('get', 'net0.ipv4.address'), self.endpoint.calls)
+
+    def test_network_lookup_is_redone_after_a_disconnect(self):
+        self.wifi.ip_info()
+        self.endpoint.modules = [WIFI_MODULE]
+        self.wifi.ip_info()
+        self.cf.disconnected.call('uri')
+        with self.assertRaises(WifiNotAvailableError):
+            self.wifi.ip_info()
 
 
 class ScanTest(WifiTestBase):
@@ -299,9 +343,9 @@ class ConnectTest(WifiTestBase):
         def poll():
             count.append(1)
             if len(count) == polls:
-                self.endpoint.values['wifi.ip'] = bytes((192, 168, 1, 5))
-                self.endpoint.values['wifi.state'] = WifiState.GOT_IP
-                self.endpoint.notified.call('state', WifiState.GOT_IP)
+                self.endpoint.values['wifi.state'] = WifiState.CONNECTED
+                self.endpoint.notified.call('state', WifiState.CONNECTED)
+                self.endpoint.network_up()
         self.endpoint.on_get['wifi.state'] = poll
 
     def fail_with(self, reason):
@@ -315,6 +359,36 @@ class ConnectTest(WifiTestBase):
         self.got_ip_after(3)
         self.assertEqual(IPv4Address('192.168.1.5'), self.wifi.connect())
         self.assertNotIn(('cmd', 'wifi.disconnect'), self.endpoint.calls)
+
+    def test_connect_waits_for_the_address_after_the_link(self):
+        self.endpoint.on_get['wifi.state'] = lambda: self.endpoint.values.update({'wifi.state': WifiState.CONNECTED})
+        polls = []
+
+        def poll():
+            polls.append(1)
+            if len(polls) == 3:
+                self.endpoint.network_up(bytes((10, 0, 0, 7)))
+        self.endpoint.on_get['network.ipv4.state'] = poll
+        self.assertEqual(IPv4Address('10.0.0.7'), self.wifi.connect())
+        self.assertEqual(3, len(polls))
+
+    def test_link_up_without_address_times_out_and_stops_the_deck(self):
+        self.endpoint.on_get['wifi.state'] = lambda: self.endpoint.values.update({'wifi.state': WifiState.CONNECTED})
+        with self.assertRaises(TimeoutError):
+            self.wifi.connect(timeout=0.05)
+        self.assertEqual(('cmd', 'wifi.disconnect'), self.endpoint.calls[-1])
+
+    def test_address_of_the_previous_link_is_not_taken(self):
+        self.endpoint.values['wifi.state'] = WifiState.CONNECTED
+        self.endpoint.network_up(bytes((10, 0, 0, 1)))
+        self.got_ip_after(3)
+        self.assertEqual(IPv4Address('192.168.1.5'), self.wifi.connect())
+
+    def test_notification_callbacks_are_removed(self):
+        self.got_ip_after(2)
+        self.wifi.connect()
+        self.assertEqual([], self.endpoint.callers['wifi'].callbacks)
+        self.assertEqual([], self.endpoint.callers['network'].callbacks)
 
     def test_failed_join_raises_with_reason_and_does_not_stop_the_deck(self):
         self.fail_with(WifiFailReason.AUTHENTICATION_FAILED)
@@ -353,17 +427,33 @@ class ConnectTest(WifiTestBase):
 class StateTest(WifiTestBase):
 
     def test_state(self):
+        self.endpoint.values['wifi.state'] = 2
+        self.assertIs(WifiState.CONNECTED, self.wifi.state())
         self.endpoint.values['wifi.state'] = 3
-        self.assertIs(WifiState.GOT_IP, self.wifi.state())
+        self.assertIs(WifiState.FAILED, self.wifi.state())
+
+    def test_ap_start_fail_reason(self):
+        self.assertEqual(WifiFailReason.AP_START_FAILED, WifiFailReason(3))
 
     def test_ip_info(self):
         self.endpoint.values.update({
-            'wifi.ip': bytes((192, 168, 1, 5)),
-            'wifi.netmask': bytes((255, 255, 255, 0)),
-            'wifi.gateway': bytes((192, 168, 1, 1)),
+            'network.ipv4.address': bytes((192, 168, 1, 5)),
+            'network.ipv4.prefix_len': 24,
+            'network.ipv4.gateway': bytes((192, 168, 1, 1)),
         })
         self.assertEqual(IpInfo(IPv4Address('192.168.1.5'), IPv4Address('255.255.255.0'),
                                 IPv4Address('192.168.1.1'), IPv4Address('0.0.0.0')), self.wifi.ip_info())
+
+    def test_ip_info_netmask(self):
+        for prefix_len, netmask in ((0, '0.0.0.0'), (8, '255.0.0.0'), (30, '255.255.255.252'),
+                                    (32, '255.255.255.255')):
+            self.endpoint.values['network.ipv4.prefix_len'] = prefix_len
+            self.assertEqual(IPv4Address(netmask), self.wifi.ip_info().netmask)
+
+    def test_ip_info_malformed_prefix_len(self):
+        self.endpoint.values['network.ipv4.prefix_len'] = 33
+        with self.assertRaises(wifi_module.WifiError):
+            self.wifi.ip_info()
 
     def test_disconnect(self):
         self.wifi.disconnect()

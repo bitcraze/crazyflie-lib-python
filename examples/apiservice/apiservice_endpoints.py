@@ -51,7 +51,7 @@ logging.basicConfig(level=logging.ERROR)
 def print_catalog(apiservice):
     info = apiservice.info()
     if info is None:
-        print('This Crazyflie has no API Service bridge (CRTP protocol 14 or later is needed)')
+        print('This Crazyflie has no API Service bridge (CRTP protocol 13.1 or later is needed)')
         return
     print(f'{info.count} endpoint(s), {info.max_in_flight} request(s) in flight, '
           f'messages up to {info.max_message} bytes')

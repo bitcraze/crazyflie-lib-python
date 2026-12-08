@@ -110,8 +110,8 @@ RETRY_INTERVAL = 0.01
 # retries back off: the interval doubles from RETRY_INTERVAL up to this one
 ENOBUFS_MAX_RETRY_INTERVAL = 0.2
 
-# First CRTP protocol version with the API Service bridge
-MIN_PROTOCOL_VERSION = 14
+# First CRTP protocol version (major, minor) with the API Service bridge
+MIN_PROTOCOL_VERSION = (13, 1)
 
 CHANNEL_CATALOG = 0
 CHANNEL_ENDPOINT = 1
@@ -801,7 +801,7 @@ class Apiservice:
             self._check_open(session)
             if session.catalog is not None:
                 return session
-            if self._cf.platform.get_protocol_version() < MIN_PROTOCOL_VERSION:
+            if self._cf.platform.get_protocol_version_info() < MIN_PROTOCOL_VERSION:
                 return None
             self._read_catalog(session, deadline)
             return session

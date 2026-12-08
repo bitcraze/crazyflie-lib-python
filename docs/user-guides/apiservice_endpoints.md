@@ -9,7 +9,7 @@ API Service bridge. Each such device is an *API Service endpoint*, named by a pa
 values are named by paths too, such as `stream.mjpeg_quality`.
 
 In the library the endpoints are reached through `cf.apiservice`. The API Service bridge needs a Crazyflie firmware with
-CRTP protocol version 14 or later. With an older firmware the list of endpoints is empty.
+CRTP protocol version 13.1 or later. With an older firmware the list of endpoints is empty.
 
 An example is in [examples/apiservice/apiservice_endpoints.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_endpoints.py).
 It prints the endpoints and reads or writes a path on one of them.

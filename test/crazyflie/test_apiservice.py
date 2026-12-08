@@ -60,6 +60,7 @@ from cflib.crazyflie.apiservice_codec import encode_value
 from cflib.crazyflie.apiservice_codec import fragment
 from cflib.crazyflie.apiservice_codec import MalformedValueError
 from cflib.crazyflie.apiservice_codec import Reassembler
+from cflib.crazyflie.platformservice import ProtocolVersion
 from cflib.crtp.crtpstack import CRTPPacket
 from cflib.crtp.crtpstack import CRTPPort
 from cflib.utils.callbacks import Caller
@@ -296,7 +297,7 @@ class FakeFirmware(threading.Thread):
 class StubCrazyflie:
     """The parts of Crazyflie that cf.apiservice uses"""
 
-    def __init__(self, firmware, protocol_version=14):
+    def __init__(self, firmware, protocol_version=ProtocolVersion(13, 1)):
         self.firmware = firmware
         self.link = object()
         self.disconnected = Caller()
@@ -306,6 +307,9 @@ class StubCrazyflie:
         self.apiservice = Apiservice(self)
 
     def get_protocol_version(self):
+        return self.protocol_version.major
+
+    def get_protocol_version_info(self):
         return self.protocol_version
 
     def add_port_callback(self, port, cb):
@@ -411,9 +415,19 @@ class InitTest(ApiserviceTestBase):
         with self.assertRaises(UnknownEndpointError):
             self.sut.endpoint('deck:nope')
 
-    def test_protocol_13_gives_empty_catalog(self):
+    def test_protocol_13_1_finds_endpoints(self):
         # Fixture
-        self.cf.protocol_version = 13
+        self.cf.protocol_version = ProtocolVersion(13, 1)
+
+        # Test
+        endpoints = self.sut.endpoints()
+
+        # Assert
+        self.assertEqual(2, len(endpoints))
+
+    def test_protocol_13_0_gives_empty_catalog(self):
+        # Fixture
+        self.cf.protocol_version = ProtocolVersion(13, 0)
 
         # Test
         endpoints = self.sut.endpoints()
@@ -1292,9 +1306,9 @@ class NotifyTest(ApiserviceTestBase):
         self.assertEqual([('a', 1), ('a', 3)], [args for args, _ in received])
         self.assertEqual([(2,)], [args for args, _ in lost])
 
-    def test_protocol_13_ignores_notifications(self):
+    def test_protocol_13_0_ignores_notifications(self):
         # Fixture
-        self.cf.protocol_version = 13
+        self.cf.protocol_version = ProtocolVersion(13, 0)
         self.assertEqual([], self.sut.endpoints())
 
         # Test

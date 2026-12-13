@@ -45,11 +45,12 @@ from cflib.crazyflie.mem import deck_memory
 from cflib.crazyflie.mem import MemoryElement
 from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
 from cflib.utils.power_switch import PowerSwitch
+from cflib.utils.reset_init import BootloaderRebootRefusedError
 
 logger = logging.getLogger(__name__)
 
 __author__ = 'Bitcraze AB'
-__all__ = ['Bootloader']
+__all__ = ['Bootloader', 'BootloaderRebootRefusedError']
 
 Target = namedtuple('Target', ['platform', 'target', 'type', 'provides', 'requires'])
 FlashArtifact = namedtuple('FlashArtifact', ['content', 'target', 'release'])
@@ -112,6 +113,14 @@ class Bootloader:
                               in_boot_cb=None)
 
     def start_bootloader(self, warm_boot=False, cf=None):
+        """
+        Start the bootloader, return True if it is reachable.
+
+        In warm boot, raise BootloaderRebootRefusedError if the Crazyflie
+        refuses to reboot to the bootloader over radio: the radio bootloader
+        lock is active (parameter system.radioBlLock) and the Crazyflie must
+        be connected to a computer over USB first.
+        """
         self.warm_booted = warm_boot
 
         if warm_boot:

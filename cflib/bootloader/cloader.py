@@ -35,6 +35,8 @@ import cflib.crtp
 from .boottypes import Target
 from .boottypes import TargetTypes
 from cflib.crtp.crtpstack import CRTPPacket
+from cflib.utils.reset_init import BootloaderRebootRefusedError
+from cflib.utils.reset_init import ResetInitReplyFilter
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Cloader']
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 class Cloader:
     """Bootloader utility for the Crazyflie"""
+
+    RESET_INIT_POLL_PERIOD = 0.1  # seconds
 
     def __init__(self, link, info_cb=None, in_boot_cb=None):
         """Init the communication class by starting to communicate with the
@@ -90,32 +94,61 @@ class Cloader:
         return None
 
     def reset_to_bootloader(self, target_id: int) -> bool:
-        pk = CRTPPacket(0xFF, [target_id, 0xFF])
-        self.link.send_packet(pk)
-        address = None
+        """ Reset to bootloader
+        The parameter target_id corresponds to the device to reset.
+
+        Return True if the reset has been done, False on timeout.
+        Raise BootloaderRebootRefusedError if the Crazyflie refuses to reboot
+        to the bootloader over radio (radio bootloader lock active without
+        USB).
+        """
+        # RESET_INIT is re-sent to poll for the reply: the nRF51 answers a
+        # bootloader packet with the next queued packet, even when safelink
+        # was left enabled and the link pings are seen as retransmissions.
+        # Replies to earlier requests can still be queued, with an outdated
+        # status, see ResetInitReplyFilter.
+        reset_init = CRTPPacket(0xFF, [target_id, 0xFF])
+        replies = ResetInitReplyFilter(target_id)
+        reply = None
+        next_request = 0.0
 
         timeout = 5  # seconds
         ts = time.time()
         while time.time() - ts < timeout:
-            pk = self.link.receive_packet(2)
+            if time.time() >= next_request:
+                self.link.send_packet(reset_init)
+                replies.request_sent()
+                next_request = time.time() + self.RESET_INIT_POLL_PERIOD
+            pk = self.link.receive_packet(0.05)
             if pk is None:
                 continue
-            if pk.port == 15 and pk.channel == 3 and len(pk.data) > 3:
-                if struct.unpack('<BB', pk.data[0:2]) != (target_id, 0xFF):
-                    continue
+            new_reply = replies.crtp_packet(pk)
+            if new_reply is not None and len(new_reply.address) >= 4:
+                reply = new_reply
+                break
 
-                address = 'B1' + binascii.hexlify(pk.data[2:6][::-1]).upper().decode('utf8')
+        if reply is None and replies.last is not None and len(replies.last.address) >= 4:
+            logger.warning('Could not make sure the RESET_INIT reply is up to date, using the last one')
+            reply = replies.last
 
-                pk = CRTPPacket(0xFF, [target_id, 0xF0, 0x00])
-                self.link.send_packet(pk)
-                time.sleep(0.5)
+        if reply is None:
+            self.link.close()
+            return False
 
-                self.link.close()
-                self.link = cflib.crtp.get_link_driver(f'radio://0/0/2M/{address}?safelink=0')
-                time.sleep(0.5)
-                return True
+        if reply.bootloader_refused:
+            self.link.close()
+            raise BootloaderRebootRefusedError()
+
+        address = 'B1' + binascii.hexlify(reply.address[0:4][::-1]).upper().decode('utf8')
+
+        pk = CRTPPacket(0xFF, [target_id, 0xF0, 0x00])
+        self.link.send_packet(pk)
+        time.sleep(0.5)
+
         self.link.close()
-        return False
+        self.link = cflib.crtp.get_link_driver(f'radio://0/0/2M/{address}?safelink=0')
+        time.sleep(0.5)
+        return True
 
     def reset_to_firmware(self, target_id: int, boot_delay: float = 0.0) -> bool:
         """ Reset to firmware
@@ -134,7 +167,7 @@ class Cloader:
                 self.link.send_packet(pk)
                 continue
             if answer.port == 15 and answer.channel == 3 and len(answer.data) > 2:
-                if struct.unpack('<BB', pk.data[0:2]) != (target_id, 0xFF):
+                if struct.unpack('<BB', answer.data[0:2]) != (target_id, 0xFF):
                     continue
                 pk = CRTPPacket(0xff, [target_id, 0xf0, 0x01])
                 self.link.send_packet(pk)

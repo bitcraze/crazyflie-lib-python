@@ -118,6 +118,7 @@ FIRMWARE_TABLE = {
     'framing': (ValueType.BYTES, True),
     'mirror': (ValueType.BOOL, True),
     'flip': (ValueType.BOOL, True),
+    'jpeg_quality': (ValueType.U8, True),
     'auto_exposure': (ValueType.BOOL, True),
     'auto_exposure_target': (ValueType.U8, True),
     'auto_exposure_detect_range': (ValueType.U8, True),

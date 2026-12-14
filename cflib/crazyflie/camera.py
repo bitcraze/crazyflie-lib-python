@@ -317,6 +317,12 @@ class Camera:
         part of the picture, not of the scene.
         """
 
+        self.jpeg_quality: CameraSetting[int] = CameraSetting(self, 'camera.jpeg_quality', ValueType.U8)
+        """JPEG quality of the stream, 1 to 100. Default 40.
+
+        Higher gives a better picture and larger frames. Setting it restarts the JPEG encoder.
+        """
+
         self.auto_exposure: CameraSetting[bool] = CameraSetting(self, 'camera.auto_exposure', ValueType.BOOL)
         """Automatic exposure on or off. Auto exposure sets exposure, gain_analog and gain_digital."""
 

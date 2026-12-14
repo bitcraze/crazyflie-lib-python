@@ -80,6 +80,7 @@ class FakeEndpoint:
             'wifi.fail_reason': WifiFailReason.NONE,
             'wifi.scan_state': 0,
             'wifi.scan_count': 0,
+            'wifi.country': 'WW',
             'network.ipv4.state': 0,
             'network.ipv4.address': bytes(4),
             'network.ipv4.prefix_len': 0,
@@ -333,6 +334,17 @@ class CredentialsTest(WifiTestBase):
         self.wifi.set_credentials(b'\xff\x01', '')
         self.assertEqual(('wifi.ssid', b'\xff\x01', ValueType.BYTES), self.endpoint.sets[0])
         self.assertEqual(('wifi.password', '', ValueType.STRING), self.endpoint.sets[1])
+
+
+class CountryTest(WifiTestBase):
+
+    def test_set_country_sends_a_string(self):
+        self.wifi.set_country('SE')
+        self.assertEqual([('wifi.country', 'SE', ValueType.STRING)], self.endpoint.sets)
+
+    def test_country(self):
+        self.assertEqual('WW', self.wifi.country())
+        self.assertIn(('get', 'wifi.country'), self.endpoint.calls)
 
 
 class ConnectTest(WifiTestBase):

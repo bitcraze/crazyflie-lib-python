@@ -30,6 +30,7 @@ cf.apiservice and returns the result.
 
     with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
         wifi = scf.cf.wifi
+        wifi.set_country('SE')
         for ap in wifi.scan():
             print(ap.ssid, ap.rssi)
         wifi.set_credentials('my-network', 'my-password')
@@ -39,9 +40,14 @@ The deck is the API Service endpoint that serves the WIFI_CONTRACT contract,
 whatever the namespace it mounts it at. Its address on the network comes from
 the NETWORK_CONTRACT contract of the same endpoint. connect() uses the deck's
 default modes: a station that gets its address with DHCP. Both contracts are
-trusted-write: the calls that change something (all but state() and
-ip_info()) need a USB connection, and raise TrustedLinkRequiredError over the
-radio.
+trusted-write: the calls that change something (all but state(), ip_info()
+and country()) need a USB connection, and raise TrustedLinkRequiredError over
+the radio.
+
+Set the country the deck is used in before scanning or connecting: it decides
+which WiFi channels the deck may use. After power-on the deck uses 'WW', the
+channels allowed everywhere (1 to 11), so it misses networks on channels 12
+and 13, which most countries allow.
 """
 import logging
 import time
@@ -196,8 +202,9 @@ class Wifi:
     def scan(self, timeout=15.0) -> List[AccessPoint]:
         """Scan for access points. Returns them sorted by RSSI, strongest first.
 
-        Raises TimeoutError if the scan does not finish within timeout seconds,
-        and WifiScanError if the deck reports a failed scan.
+        The scan covers the channels of the country, see set_country(). Raises
+        TimeoutError if the scan does not finish within timeout seconds, and
+        WifiScanError if the deck reports a failed scan.
         """
         wifi = self._binding()
         deadline = time.monotonic() + timeout
@@ -242,6 +249,24 @@ class Wifi:
         wifi = self._binding()
         wifi.set('ssid', bytes(ssid), ValueType.BYTES)
         wifi.set('password', password, ValueType.STRING)
+
+    def set_country(self, code: str) -> None:
+        """Store the country the deck is used in, as a two-letter code such as 'SE' or 'US'.
+
+        The country decides which WiFi channels the deck may use. The codes are
+        uppercase ISO 3166-1 codes, plus 'EU' for the European Union and 'WW'
+        for anywhere in the world; see the country list of the bitcraze.wifi
+        contract. The deck rejects any other code with EndpointError
+        (INVALID_VALUE).
+
+        The deck keeps the country in RAM only: after power-on it is 'WW'.
+        scan() and connect() apply it, so set it before them.
+        """
+        self._binding().set('country', code, ValueType.STRING)
+
+    def country(self) -> str:
+        """The country code stored on the deck, see set_country()"""
+        return self._binding().get('country')
 
     def connect(self, timeout=30.0) -> IPv4Address:
         """Join the stored network and wait until the deck has an IP address.

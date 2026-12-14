@@ -152,6 +152,12 @@ FIRMWARE_TABLE = {
     'gamma': (ValueType.BYTES, True),
     'lens_shading': (ValueType.BOOL, True),
     'lens_shading_gains': (ValueType.BYTES, True),
+    'frames_encoded': (ValueType.U32, False),
+    'frames_sent': (ValueType.U32, False),
+    'frames_dropped_link_stalled': (ValueType.U32, False),
+    'frames_dropped_no_memory': (ValueType.U32, False),
+    'frames_dropped_send_error': (ValueType.U32, False),
+    'frames_dropped_invalid': (ValueType.U32, False),
 }
 
 # A framing as camera_api.c puts it on the wire: crop (16, 8, 640, 480), skip (1, 2), binning (1, 1), scale (2, 4)

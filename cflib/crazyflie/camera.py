@@ -507,6 +507,34 @@ class Camera:
         so a calibration stays right for the lens.
         """
 
+        # Stream counters: u32 counts since the WiFi Camera Deck booted. They are never reset and
+        # wrap around, so compare two reads modulo 2**32. Frames the stream skips are not counted:
+        # they are frames_encoded minus frames_sent minus the four frames_dropped_* counters.
+
+        self.frames_encoded: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_encoded', ValueType.U32)
+        """Frames that the JPEG encoder finished, since boot. Read-only."""
+
+        self.frames_sent: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_sent', ValueType.U32)
+        """Frames sent to the viewer, since boot. Read-only."""
+
+        self.frames_dropped_link_stalled: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_dropped_link_stalled', ValueType.U32)
+        """Frames given up because the WiFi link took no packet for 1 s, since boot. Read-only."""
+
+        self.frames_dropped_no_memory: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_dropped_no_memory', ValueType.U32)
+        """Frames given up for lack of memory for a packet, since boot. Read-only."""
+
+        self.frames_dropped_send_error: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_dropped_send_error', ValueType.U32)
+        """Frames given up because the network refused a packet, since boot. Read-only."""
+
+        self.frames_dropped_invalid: ReadOnlyCameraSetting[int] = ReadOnlyCameraSetting(
+            self, 'camera.frames_dropped_invalid', ValueType.U32)
+        """Frames that were empty or larger than 1 MB, since boot. Read-only."""
+
     def endpoint(self, timeout: float | None = None) -> ApiserviceEndpoint:
         """The API Service endpoint of the WiFi Camera Deck. Raises CameraNotFoundError.
 

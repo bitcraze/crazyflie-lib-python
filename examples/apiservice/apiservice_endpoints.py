@@ -26,9 +26,9 @@ List the API Service endpoints of a Crazyflie, and read or write a path on one.
 
     python3 apiservice_endpoints.py
         prints the catalog, with readiness and limits
-    python3 apiservice_endpoints.py deck:bcCam stream.mjpeg_quality
+    python3 apiservice_endpoints.py deck:bcCam camera.jpeg_quality
         reads a path
-    python3 apiservice_endpoints.py deck:bcCam stream.mjpeg_quality 80
+    python3 apiservice_endpoints.py deck:bcCam camera.jpeg_quality 80
         writes a path. The value is converted to the type the path has now,
         or to the type given with --type (for example --type u8)
 
@@ -114,7 +114,7 @@ def main():
     parser.add_argument('--type', dest='type_name', choices=[t.name.lower() for t in ValueType],
                         help='wire type of the value to write (default: the type the path has now)')
     parser.add_argument('endpoint', nargs='?', help='endpoint path, for example deck:bcCam')
-    parser.add_argument('path', nargs='?', help='path to read or write, for example stream.mjpeg_quality')
+    parser.add_argument('path', nargs='?', help='path to read or write, for example camera.jpeg_quality')
     parser.add_argument('value', nargs='?', help='value to write')
     args = parser.parse_args()
 

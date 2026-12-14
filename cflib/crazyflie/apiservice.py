@@ -30,8 +30,8 @@ in a catalog and tunnels API Service requests to them.
 
     with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
         cam = scf.cf.apiservice.endpoint('deck:bcCam')
-        quality = cam.get_typed('stream.mjpeg_quality')
-        cam.set('stream.mjpeg_quality', 80, quality.type)
+        quality = cam.get_typed('camera.jpeg_quality')
+        cam.set('camera.jpeg_quality', 80, quality.type)
 
 The calls block and raise, with a timeout on each of them. submit() is a
 non-blocking primitive for code that runs in callbacks.

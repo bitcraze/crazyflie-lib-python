@@ -6,7 +6,7 @@ page_id: apiservice_endpoints
 Some devices on a Crazyflie, such as the WiFi Camera Deck, have settings and commands of their own. They serve them
 through the API Service protocol (`bitcraze.api`), and the Crazyflie makes them available on CRTP port 10, the
 API Service bridge. Each such device is an *API Service endpoint*, named by a path such as `deck:bcCam`. Inside an endpoint,
-values are named by paths too, such as `stream.mjpeg_quality`.
+values are named by paths too, such as `camera.jpeg_quality`.
 
 In the library the endpoints are reached through `cf.apiservice`. The API Service bridge needs a Crazyflie firmware with
 CRTP protocol version 13.1 or later. With an older firmware the list of endpoints is empty.
@@ -40,9 +40,9 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
         print(ep.id, ep.path, ep.is_ready())
 
     cam = apiservice.endpoint('deck:bcCam')
-    quality = cam.get_typed('stream.mjpeg_quality')   # TypedValue(type, value)
+    quality = cam.get_typed('camera.jpeg_quality')   # TypedValue(type, value)
     print(quality.value)
-    cam.set('stream.mjpeg_quality', 80, quality.type)   # ints need their wire type
+    cam.set('camera.jpeg_quality', 80, quality.type)   # ints need their wire type
 ```
 
 Reading the type first with `get_typed()` lets a script set an integer path without hard-coding its width.
@@ -110,7 +110,7 @@ def on_response(error, response):
     else:
         print('Response bytes:', response.hex())
 
-cam.submit(build_get(0, 'stream.mjpeg_quality'), on_response)
+cam.submit(build_get(0, 'camera.jpeg_quality'), on_response)
 ```
 
 The callback runs once, on the incoming-packet thread, with either an error or the whole response. `submit()` has
@@ -119,8 +119,8 @@ before anything is sent, such as a message too large, are raised by `submit()` i
 
 ## Change notifications
 
-An endpoint can report when one of its values changes, for example when setting one WiFi Camera Deck setting changes
-another one. The Crazyflie forwards these notifications once the client asks for them:
+An endpoint can report when one of its values changes, for example when the WiFi Camera Deck joins or leaves its WiFi
+network (`wifi.state`). The Crazyflie forwards these notifications once the client asks for them:
 
 ```python
 cam = scf.cf.apiservice.endpoint('deck:bcCam')

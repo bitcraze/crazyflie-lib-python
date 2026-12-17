@@ -40,6 +40,7 @@ from cflib.crazyflie.apiservice import ApiserviceBusyError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import Contract
 from cflib.crazyflie.apiservice import ContractBinding
 from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import CrazyflieApiserviceError
@@ -48,7 +49,6 @@ from cflib.crazyflie.apiservice import EndpointNotReadyError
 from cflib.crazyflie.apiservice import EndpointStatus
 from cflib.crazyflie.apiservice import FirmwareErrno
 from cflib.crazyflie.apiservice import MessageTooLargeError
-from cflib.crazyflie.apiservice import SchemaModule
 from cflib.crazyflie.apiservice import TrustedLinkRequiredError
 from cflib.crazyflie.apiservice import TypedValue
 from cflib.crazyflie.apiservice import UnexpectedResponseError
@@ -68,8 +68,8 @@ from cflib.utils.callbacks import Caller
 HOLD = None
 
 
-def schema_entry(namespace, contract_id, major, minor, flags=0):
-    """The value of CMD meta.schema_module for one entry"""
+def contract_entry(namespace, contract_id, major, minor, flags=0):
+    """The value of CMD meta.contract for one entry"""
     return (bytes((len(namespace),)) + namespace.encode() + bytes((len(contract_id),)) + contract_id.encode()
             + bytes((major, minor, flags)))
 
@@ -104,8 +104,8 @@ class FakeFirmware(threading.Thread):
         self.crc_offset = 0
         self.before_reset_answer = None
         self.values = {}
-        # Schema Modules by endpoint ID, (namespace, contract_id, major, minor[, flags]),
-        # served by meta.schema_module_count and meta.schema_module
+        # Contracts by endpoint ID, (namespace, contract_id, major, minor[, flags]),
+        # served by meta.contract_count and meta.contract
         self.contracts = {}
         self.handler = None
         # Endpoint IDs with notification forwarding on, and SET_NOTIFY behaviour
@@ -277,13 +277,13 @@ class FakeFirmware(threading.Thread):
         path = request[3:3 + path_len].decode()
         key = (endpoint_id, path)
         contracts = self.contracts.get(endpoint_id)
-        if contracts is not None and request[0] == 0x01 and path == 'meta.schema_module_count':
+        if contracts is not None and request[0] == 0x01 and path == 'meta.contract_count':
             return [(0, value(request, encode_value(len(contracts), ValueType.U8)))]
-        if contracts is not None and request[0] == 0x03 and path == 'meta.schema_module':
+        if contracts is not None and request[0] == 0x03 and path == 'meta.contract':
             index = decode_value(request[3 + path_len:]).value if len(request) > 3 + path_len else None
             if not isinstance(index, int) or index >= len(contracts):
                 return [(0, error(request, ApiserviceErrorCode.INVALID_VALUE, b'index out of range'))]
-            return [(0, value(request, encode_value(schema_entry(*contracts[index]))))]
+            return [(0, value(request, encode_value(contract_entry(*contracts[index]))))]
         if request[0] == 0x01:
             if key not in self.values:
                 return [(0, error(request, ApiserviceErrorCode.UNKNOWN_PATH, b'no such path'))]
@@ -1337,30 +1337,30 @@ class ContractTest(ApiserviceTestBase):
         found = []
         for request_endpoint, request in self.fw.requests:
             path = request[3:3 + request[2]].decode()
-            if request_endpoint == endpoint_id and path.startswith('meta.schema_module'):
+            if request_endpoint == endpoint_id and path.startswith('meta.contract'):
                 rest = request[3 + request[2]:]
                 found.append((request[0], path, decode_value(rest).value if rest else None))
         return found
 
-    def test_schema_modules_are_read_by_index(self):
+    def test_contracts_are_read_by_index(self):
         # Test
-        actual = self.cam().schema_modules()
+        actual = self.cam().contracts()
 
         # Assert
-        self.assertEqual([SchemaModule('wifi', 'bitcraze.wifi', 1, 2, 0x01),
-                          SchemaModule('stream', 'bitcraze.mjpeg', 0, 1, 0)], actual)
+        self.assertEqual([Contract('wifi', 'bitcraze.wifi', 1, 2, 0x01),
+                          Contract('stream', 'bitcraze.mjpeg', 0, 1, 0)], actual)
         self.assertTrue(actual[0].trusted_write)
         self.assertFalse(actual[1].trusted_write)
-        self.assertEqual([(0x01, 'meta.schema_module_count', None), (0x03, 'meta.schema_module', 0),
-                          (0x03, 'meta.schema_module', 1)], self.contract_requests(1))
+        self.assertEqual([(0x01, 'meta.contract_count', None), (0x03, 'meta.contract', 0),
+                          (0x03, 'meta.contract', 1)], self.contract_requests(1))
 
     def test_unknown_flag_bits_are_kept(self):
         self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2, 0xfe)]
-        module = self.cam().schema_modules()[0]
-        self.assertEqual(0xfe, module.flags)
-        self.assertFalse(module.trusted_write)
+        contract = self.cam().contracts()[0]
+        self.assertEqual(0xfe, contract.flags)
+        self.assertFalse(contract.trusted_write)
 
-    def test_schema_modules_are_read_once_per_connection(self):
+    def test_contracts_are_read_once_per_connection(self):
         # Fixture
         self.sut.contract('bitcraze.wifi@1.0')
         self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
@@ -1373,7 +1373,7 @@ class ContractTest(ApiserviceTestBase):
         # Assert
         self.assertEqual('wifi', cached.namespace)
         self.assertEqual('net', refreshed.namespace)
-        self.assertEqual(2, self.contract_requests(1).count((0x01, 'meta.schema_module_count', None)))
+        self.assertEqual(2, self.contract_requests(1).count((0x01, 'meta.contract_count', None)))
 
     def test_refresh_contracts_of_every_endpoint(self):
         # Fixture
@@ -1387,7 +1387,7 @@ class ContractTest(ApiserviceTestBase):
         with self.assertRaises(AmbiguousContractError):
             self.sut.contract('bitcraze.wifi@1.0')
 
-    def test_schema_modules_are_read_again_after_a_reconnect(self):
+    def test_contracts_are_read_again_after_a_reconnect(self):
         # Fixture
         self.sut.contract('bitcraze.wifi@1.0')
         self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
@@ -1403,30 +1403,30 @@ class ContractTest(ApiserviceTestBase):
         # Fixture
         self.fw.ready[1] = False
         with self.assertRaises(EndpointNotReadyError):
-            self.cam().schema_modules()
+            self.cam().contracts()
         self.fw.ready[1] = True
 
         # Test
-        actual = self.cam().schema_modules()
+        actual = self.cam().contracts()
 
         # Assert
         self.assertEqual(2, len(actual))
 
     def test_count_of_another_type(self):
         self.fw.contracts.pop(1)
-        self.fw.values[(1, 'meta.schema_module_count')] = encode_value(b'\x01')
+        self.fw.values[(1, 'meta.contract_count')] = encode_value(b'\x01')
         with self.assertRaises(UnexpectedResponseError):
-            self.cam().schema_modules()
+            self.cam().contracts()
 
     def test_malformed_entry(self):
         self.fw.contracts[1] = [('wi.fi', 'bitcraze.wifi', 1, 2)]
         with self.assertRaises(MalformedValueError):
-            self.cam().schema_modules()
+            self.cam().contracts()
 
     def test_namespace_declared_twice(self):
         self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2), ('wifi', 'bitcraze.net', 1, 0)]
         with self.assertRaisesRegex(UnexpectedResponseError, 'twice'):
-            self.cam().schema_modules()
+            self.cam().contracts()
 
     def test_contract_get_set_cmd_use_the_namespace(self):
         # Fixture
@@ -1498,7 +1498,7 @@ class ContractTest(ApiserviceTestBase):
                          [(b.endpoint.path, b.namespace) for b in found])
         self.assertEqual('wifi', on_cam.namespace)
 
-    def test_contracts_lists_every_module(self):
+    def test_contracts_lists_every_contract(self):
         # Test
         actual = self.sut.contracts()
 

@@ -92,12 +92,12 @@ STEP_AUTO_EXPOSURE = bytes.fromhex('1a020014' + b'camera.auto_exposure'.hex() + 
 STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001')
 
 
-SCHEMA_0_1 = [('storage', 'bitcraze.storage', 0, 1)]
-SCHEMA_0_2 = [('storage', 'bitcraze.storage', 0, 2)]
+CONTRACTS_0_1 = [('storage', 'bitcraze.storage', 0, 1)]
+CONTRACTS_0_2 = [('storage', 'bitcraze.storage', 0, 2)]
 
 
-def schema_entry(namespace, contract_id, major, minor, flags=0):
-    """The value of CMD meta.schema_module for one entry"""
+def contract_entry(namespace, contract_id, major, minor, flags=0):
+    """The value of CMD meta.contract for one entry"""
     return (bytes((len(namespace),)) + namespace.encode() + bytes((len(contract_id),)) + contract_id.encode()
             + bytes((major, minor, flags)))
 
@@ -106,7 +106,7 @@ class FakeStore:
     """The storage.* paths of cf:stm32, as the storage slice spec describes them.
 
     It serves bitcraze.storage 0.1, and the paths 0.2 adds (streamed writes,
-    paged reads, storage.max_steps) when schema_modules gives a minor version
+    paged reads, storage.max_steps) when contracts gives a minor version
     of 2 or more, as the design note of large scripts describes them.
     """
 
@@ -127,9 +127,9 @@ class FakeStore:
         # Hold storage.run; while it is held (running), the store answers nothing else
         self.hold_run = False
         self.running = False
-        # The Schema Modules, (namespace, contract_id, major, minor[, flags]),
-        # served by meta.schema_module_count and meta.schema_module
-        self.schema_modules = SCHEMA_0_1
+        # The contracts, (namespace, contract_id, major, minor[, flags]),
+        # served by meta.contract_count and meta.contract
+        self.contracts = CONTRACTS_0_1
         # 0.2: most steps of a script, room for steps in a storage.read answer
         self.max_steps = 40
         self.read_room = 248
@@ -155,7 +155,7 @@ class FakeStore:
     @property
     def streams(self):
         """True when the store serves 0.2: streamed writes and paged reads"""
-        return any(module[1] == 'bitcraze.storage' and module[3] >= 2 for module in self.schema_modules)
+        return any(contract[1] == 'bitcraze.storage' and contract[3] >= 2 for contract in self.contracts)
 
     def handle(self, request):
         kind = request[0]
@@ -170,8 +170,8 @@ class FakeStore:
         if kind == MessageKind.GET and path == 'storage.max_steps' and self.streams:
             return value(request, encode_value(self.max_steps, ValueType.U8))
         if kind == MessageKind.GET:
-            if path == 'meta.schema_module_count':
-                return value(request, encode_value(len(self.schema_modules), ValueType.U8))
+            if path == 'meta.contract_count':
+                return value(request, encode_value(len(self.contracts), ValueType.U8))
             if path == 'storage.free':
                 return value(request, encode_value(max(0, self.budget - self._used()), ValueType.U16))
             if path == 'storage.max_script':
@@ -179,10 +179,10 @@ class FakeStore:
             if path == 'storage.count':
                 return value(request, encode_value(len(self.scripts), ValueType.U8))
         elif kind == MessageKind.CMD:
-            if path == 'meta.schema_module':
-                if not isinstance(arg, int) or arg >= len(self.schema_modules):
+            if path == 'meta.contract':
+                if not isinstance(arg, int) or arg >= len(self.contracts):
                     return error(request, ApiserviceErrorCode.INVALID_VALUE, b'index out of range')
-                return value(request, encode_value(schema_entry(*self.schema_modules[arg])))
+                return value(request, encode_value(contract_entry(*self.contracts[arg])))
             handler = getattr(self, '_' + path.replace('.', '_'), None)
             if handler is not None and path.startswith('storage.'):
                 return handler(request, arg)
@@ -1695,8 +1695,8 @@ class SingleSettingTest(StorageTestBase):
 class StoreVersionTest(StorageTestBase):
 
     @staticmethod
-    def _modules(*modules):
-        return list(modules)
+    def _contracts(*contracts):
+        return list(contracts)
 
     def test_read_once_per_connection(self):
         # Test
@@ -1705,13 +1705,13 @@ class StoreVersionTest(StorageTestBase):
         stored(self.cam()).set('a', 'x')
 
         # Assert
-        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'meta.schema_module_count')))
+        self.assertEqual(1, len(self.store_requests(MessageKind.GET, 'meta.contract_count')))
         self.assertEqual((0, 1), self.sut.storage.version)
 
     def test_each_spoken_version_is_accepted(self):
         for minor in (1, 2):
             with self.subTest(minor=minor):
-                self.store.schema_modules = self._modules(
+                self.store.contracts = self._contracts(
                     ('meta', 'bitcraze.meta', 3, 0), ('storage', 'bitcraze.storage', 0, minor, 0x80))
                 self.sut.storage._disconnected()
                 self.sut.refresh_contracts()
@@ -1720,13 +1720,13 @@ class StoreVersionTest(StorageTestBase):
 
     def test_unknown_minor_of_major_0_is_refused(self):
         # A major 0 contract matches only its exact minor
-        self.store.schema_modules = self._modules(('storage', 'bitcraze.storage', 0, 3))
+        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 0, 3))
         with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.3.*speaks 0.2 and 0.1'):
             self.sut.storage.scripts()
 
     def test_other_major_is_refused(self):
         # Fixture
-        self.store.schema_modules = self._modules(('storage', 'bitcraze.storage', 1, 0))
+        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 1, 0))
 
         # Test
         with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*speaks 0.2 and 0.1') as cm:
@@ -1734,22 +1734,22 @@ class StoreVersionTest(StorageTestBase):
 
         # Assert: refused before any storage request
         self.assertIsInstance(cm.exception, ApiserviceError)
-        self.assertEqual(['meta.schema_module_count', 'meta.schema_module'],
+        self.assertEqual(['meta.contract_count', 'meta.contract'],
                          [_decode_path(r, 2)[0] for r in self.store_requests()])
         with self.assertRaises(StoreVersionError):
             stored(self.cam()).set('a', 'x')
         self.assertEqual([], self.writes())
 
     def test_missing_contract_is_refused(self):
-        self.store.schema_modules = self._modules(('meta', 'bitcraze.meta', 0, 1))
+        self.store.contracts = self._contracts(('meta', 'bitcraze.meta', 0, 1))
         with self.assertRaisesRegex(StoreVersionError, 'does not serve bitcraze.storage'):
             self.sut.storage.free()
 
     def test_other_namespace_is_refused(self):
-        self.store.schema_modules = self._modules(('store', 'bitcraze.storage', 0, 1))
+        self.store.contracts = self._contracts(('store', 'bitcraze.storage', 0, 1))
         with self.assertRaisesRegex(StoreVersionError, "under 'store'.*'storage'"):
             self.sut.storage.free()
-        self.assertEqual(['meta.schema_module_count', 'meta.schema_module'],
+        self.assertEqual(['meta.contract_count', 'meta.contract'],
                          [_decode_path(r, 2)[0] for r in self.store_requests()])
         self.assertIsNone(self.sut.storage.version)
 
@@ -1775,19 +1775,19 @@ class ReconnectTest(StorageTestBase):
 
                 # Assert
                 self.assertIsNone(self.sut.storage.version)
-                self.store.schema_modules = self._modules_minor(2)
+                self.store.contracts = self._contracts_minor(2)
                 self.store.max_script = 20
                 self._use_the_store()
                 self.assertEqual((0, 2), self.sut.storage.version)
                 self.assertEqual(20, self.sut.storage.max_script())
-                self.assertEqual(2, len(self.store_requests(MessageKind.GET, 'meta.schema_module_count')))
+                self.assertEqual(2, len(self.store_requests(MessageKind.GET, 'meta.contract_count')))
                 self.assertEqual(2, len(self.store_requests(MessageKind.GET, 'storage.max_script')))
-                self.store.schema_modules = self._modules_minor(1)
+                self.store.contracts = self._contracts_minor(1)
                 self.store.max_script = 180
                 caller.call(*args)
 
     @staticmethod
-    def _modules_minor(minor):
+    def _contracts_minor(minor):
         return [('storage', 'bitcraze.storage', 0, minor)]
 
 
@@ -1871,14 +1871,14 @@ class StreamedStorageTest(StorageTestBase):
 
     def setUp(self):
         super().setUp()
-        self.store.schema_modules = SCHEMA_0_2
+        self.store.contracts = CONTRACTS_0_2
         self.store.max_script = 1024
         self.store.budget = 2048
 
     def paths(self):
         """Paths of the storage commands sent to cf:stm32, without the reads of its contracts"""
         return [path for path in (_decode_path(r, 2)[0] for r in self.store_requests(MessageKind.CMD))
-                if path != 'meta.schema_module']
+                if path != 'meta.contract']
 
     def args(self, path):
         return [decode_value(r[_decode_path(r, 2)[1]:]).value for r in self.store_requests(MessageKind.CMD, path)]
@@ -1993,7 +1993,7 @@ class StreamedStorageTest(StorageTestBase):
         self.assertEqual(1024, self.sut.storage.max_script())
 
     def test_store_0_1_is_not_asked_for_max_steps(self):
-        self.store.schema_modules = SCHEMA_0_1
+        self.store.contracts = CONTRACTS_0_1
         self.store.max_script = 180
         stored(self.cam()).set('a', 'x')
         self.assertEqual([], self.store_requests(MessageKind.GET, 'storage.max_steps'))
@@ -2550,7 +2550,7 @@ class StreamedStorageTest(StorageTestBase):
         # Fixture: recorded with a 0.2 store; the next connection has a 0.1 one
         script = camera_script(stored(self.cam(), 'full'))
         self.cf.connection_lost.call('radio://0/80/2M', 'lost')
-        self.store.schema_modules = SCHEMA_0_1
+        self.store.contracts = CONTRACTS_0_1
         self.fw.requests.clear()
 
         # Test

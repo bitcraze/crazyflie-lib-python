@@ -31,7 +31,7 @@ It contains:
 * builders for GET, SET and CMD requests and a parser for responses,
 * a decoder for NOTIFY messages,
 * the fragmenter and reassembler used on the tunnel channel (channel 2),
-* the meta.schema_module entry decoder and the contract match rule,
+* the meta.contract entry decoder and the contract match rule,
 * the encodings of API storage (bitcraze.storage): script IDs, steps, and the
   answers of storage.list, storage.read, storage.run and storage.results.
 """
@@ -48,8 +48,8 @@ __all__ = ['ValueType', 'TypedValue', 'UnknownValue', 'MessageKind',
            'MalformedValueError', 'NO_ARG', 'encode_value', 'decode_value',
            'encode_path', 'build_get', 'build_set', 'build_cmd',
            'parse_response', 'decode_notify', 'fragment', 'Reassembler',
-           'SchemaModule', 'ContractSpec', 'parse_contract_spec', 'decode_schema_module',
-           'SCHEMA_MODULE_TRUSTED_WRITE', 'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
+           'Contract', 'ContractSpec', 'parse_contract_spec', 'decode_contract',
+           'CONTRACT_TRUSTED_WRITE', 'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
            'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_SCRIPT_NAME',
            'check_script_name', 'check_step_path', 'ContractTarget', 'script_id_of',
            'encode_script_id', 'decode_script_id', 'encode_step', 'decode_step',
@@ -659,9 +659,9 @@ _SEGMENT_RE = re.compile(_SEGMENT)
 _DOTTED_RE = re.compile(r'{0}(\.{0})*'.format(_SEGMENT))
 _CONTRACT_SPEC_RE = re.compile(r'({0}(?:\.{0})*)@(\d+)(?:\.(\d+))?'.format(_SEGMENT))
 
-# Flag of a Schema Module: SET and CMD requests under its namespace are only
+# Flag of a contract: SET and CMD requests under its namespace are only
 # served over a trusted link (USB). The other bits are reserved.
-SCHEMA_MODULE_TRUSTED_WRITE = 0x01
+CONTRACT_TRUSTED_WRITE = 0x01
 
 
 class ContractSpec(NamedTuple):
@@ -674,8 +674,8 @@ class ContractSpec(NamedTuple):
         return '{}@{}.{}'.format(self.contract_id, self.major, self.minor)
 
 
-class SchemaModule(NamedTuple):
-    """One entry of meta.schema_module: a contract mounted at a namespace.
+class Contract(NamedTuple):
+    """One entry of meta.contract: a contract mounted at a namespace.
 
     flags holds the bits as the endpoint sent them, unknown ones included.
     """
@@ -692,10 +692,10 @@ class SchemaModule(NamedTuple):
     @property
     def trusted_write(self):
         """True when SET and CMD under the namespace need a trusted link (USB)"""
-        return bool(self.flags & SCHEMA_MODULE_TRUSTED_WRITE)
+        return bool(self.flags & CONTRACT_TRUSTED_WRITE)
 
     def satisfies(self, spec):
-        """True when this module serves the contract spec asks for.
+        """True when this contract serves the one spec asks for.
 
         Same ID and same major, and a minor at least the requested one. A
         major 0 contract matches only its exact minor, as semver treats 0.x.
@@ -728,26 +728,26 @@ def parse_contract_spec(spec):
 
 def _decode_entry_string(data, offset, what, pattern):
     if offset >= len(data):
-        raise MalformedValueError('Schema module entry ends before its {} length'.format(what))
+        raise MalformedValueError('Contract entry ends before its {} length'.format(what))
     length = data[offset]
     start = offset + 1
     end = start + length
     if length == 0:
-        raise MalformedValueError('Schema module {} is empty'.format(what))
+        raise MalformedValueError('The {} of a contract entry is empty'.format(what))
     if end > len(data):
-        raise MalformedValueError('Schema module {} extends past the entry'.format(what))
+        raise MalformedValueError('The {} of a contract entry extends past the entry'.format(what))
     raw = bytes(data[start:end])
     try:
         text = raw.decode('ascii')
     except UnicodeDecodeError:
-        raise MalformedValueError('Schema module {} is not ASCII: {!r}'.format(what, raw)) from None
+        raise MalformedValueError('The {} of a contract entry is not ASCII: {!r}'.format(what, raw)) from None
     if pattern.fullmatch(text) is None:
-        raise MalformedValueError('Schema module {} {!r} has invalid syntax'.format(what, text))
+        raise MalformedValueError('The {} of a contract entry has invalid syntax: {!r}'.format(what, text))
     return text, end
 
 
-def decode_schema_module(data):
-    """Decode the bytes value of CMD meta.schema_module into a SchemaModule.
+def decode_contract(data):
+    """Decode the bytes value of CMD meta.contract into a Contract.
 
     namespace_len, namespace, contract_id_len, contract_id, major:u8, minor:u8,
     flags:u8. Raises MalformedValueError when the entry breaks the API Service
@@ -757,10 +757,10 @@ def decode_schema_module(data):
     namespace, offset = _decode_entry_string(data, 0, 'namespace', _SEGMENT_RE)
     contract_id, offset = _decode_entry_string(data, offset, 'contract ID', _DOTTED_RE)
     if offset + 3 > len(data):
-        raise MalformedValueError('Schema module {} ends before its version and flags'.format(contract_id))
+        raise MalformedValueError('The contract entry of {} ends before its version and flags'.format(contract_id))
     if offset + 3 != len(data):
-        raise MalformedValueError('{} bytes after the schema module entry'.format(len(data) - offset - 3))
-    return SchemaModule(namespace, contract_id, data[offset], data[offset + 1], data[offset + 2])
+        raise MalformedValueError('{} bytes after the contract entry'.format(len(data) - offset - 3))
+    return Contract(namespace, contract_id, data[offset], data[offset + 1], data[offset + 2])
 
 
 def encode_step(request):

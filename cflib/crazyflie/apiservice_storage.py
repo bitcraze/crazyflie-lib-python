@@ -98,7 +98,7 @@ __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'Con
 # The endpoint that serves the store, the contract and the namespace it is
 # served under, the major version of it that this library speaks, and the
 # versions it speaks, newest first. A major 0 contract matches only its exact
-# minor (see SchemaModule.satisfies()), so a newer minor needs a newer cflib.
+# minor (see Contract.satisfies()), so a newer minor needs a newer cflib.
 STORE_ENDPOINT = STORE_ENDPOINT_PATH
 STORE_CONTRACT = 'bitcraze.storage'
 STORE_NAMESPACE = 'storage'
@@ -690,7 +690,7 @@ class Storage:
     cf.apiservice exceptions: an ERROR answer from the store is an
     EndpointError, for example COMMAND_REJECTED 'storage full'. Without a
     cf:stm32 endpoint, UnknownEndpointError is raised. The first request of a
-    connection reads the Schema Modules of cf:stm32, and raises
+    connection reads the contracts of cf:stm32, and raises
     StoreVersionError unless it serves bitcraze.storage in one of
     STORE_VERSIONS. version is then the (major, minor) it serves.
 
@@ -706,7 +706,7 @@ class Storage:
 
     def __init__(self, apiservice):
         self._apiservice = apiservice
-        # (session, version): the session whose Schema Modules were
+        # (session, version): the session whose contracts were
         # checked, and the (major, minor) it serves. One tuple, read once by
         # each call, since a disconnect clears it from the link thread.
         self._checked = None
@@ -910,19 +910,19 @@ class Storage:
     # Helpers
 
     def _check_version(self, store, deadline):
-        found = [module for module in store.schema_modules(self._remaining(deadline))
-                 if module.contract_id == STORE_CONTRACT]
+        found = [contract for contract in store.contracts(self._remaining(deadline))
+                 if contract.contract_id == STORE_CONTRACT]
         if not found:
             raise StoreVersionError('{} does not serve {}'.format(STORE_ENDPOINT, STORE_CONTRACT))
-        module = found[0]
-        if module.namespace != STORE_NAMESPACE:
+        contract = found[0]
+        if contract.namespace != STORE_NAMESPACE:
             raise StoreVersionError('{} serves {} under {!r}, this library expects {!r}: update cflib'.format(
-                STORE_ENDPOINT, STORE_CONTRACT, module.namespace, STORE_NAMESPACE))
-        if not any(module.satisfies(ContractSpec(STORE_CONTRACT, major, minor)) for major, minor in STORE_VERSIONS):
+                STORE_ENDPOINT, STORE_CONTRACT, contract.namespace, STORE_NAMESPACE))
+        if not any(contract.satisfies(ContractSpec(STORE_CONTRACT, major, minor)) for major, minor in STORE_VERSIONS):
             raise StoreVersionError('{} serves {} {}.{}, this library speaks {}: update cflib'.format(
-                STORE_ENDPOINT, STORE_CONTRACT, module.major, module.minor,
+                STORE_ENDPOINT, STORE_CONTRACT, contract.major, contract.minor,
                 ' and '.join('{}.{}'.format(*version) for version in STORE_VERSIONS)))
-        return module.major, module.minor
+        return contract.major, contract.minor
 
     def _limits(self, timeout=None):
         """The _Limits of the store, read once per connection"""
@@ -977,7 +977,7 @@ class Storage:
         return max(0.0, deadline - time.monotonic())
 
     def _store(self, deadline):
-        """The cf:stm32 endpoint, its schema checked once per connection"""
+        """The cf:stm32 endpoint, its contract checked once per connection"""
         return self._store_version(deadline)[0]
 
     def _store_version(self, deadline):

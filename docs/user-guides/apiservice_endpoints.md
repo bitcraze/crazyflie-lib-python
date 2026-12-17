@@ -59,8 +59,8 @@ The calls block and raise an exception on failure, with a timeout on every call.
 | `endpoint(path, timeout=None)` | The endpoint with this path, for example `'deck:bcCam'`. Raises `UnknownEndpointError`. |
 | `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'bitcraze.wifi@0.1'`. See [Contracts](#contracts). |
 | `find_contracts(contract, timeout=None)` | Every `ContractBinding` that serves a contract, on every endpoint. |
-| `contracts(timeout=None)` | A `ContractBinding` for every Schema Module of every endpoint. |
-| `refresh_contracts()` | Forget the Schema Modules read on this connection, so that the next search reads them again. |
+| `contracts(timeout=None)` | A `ContractBinding` for every contract of every endpoint. `ApiserviceEndpoint.contracts()` returns `Contract` objects instead. |
+| `refresh_contracts()` | Forget the contracts read on this connection, so that the next search reads them again. |
 | `info(timeout=None)` | `BridgeInfo(count, catalog_crc, max_in_flight, max_message)`, or `None` when the Crazyflie has no API Service bridge. |
 | `default_timeout` | Timeout of every call that does not give one, in seconds. 3 s by default. |
 | `storage` | The API storage of the Crazyflie, see [Stored settings](#stored-settings-api-storage). |
@@ -85,9 +85,9 @@ does not use API Service endpoints pays nothing. It is kept until the connection
 | `notified` | `Caller` of the change notifications, see [Change notifications](#change-notifications). |
 | `notify_lost` | `Caller` of the lost notification reports. |
 | `set_notify(enabled, timeout=None)` | Turn the forwarding of this endpoint's notifications on or off. |
-| `schema_modules(timeout=None)` | The `SchemaModule(namespace, contract_id, major, minor, flags)` list of the endpoint, read once per connection. |
+| `contracts(timeout=None)` | The `Contract(namespace, contract_id, major, minor, flags)` list of the endpoint, read once per connection. A `Contract` only describes the contract, unlike the `ContractBinding` objects of `cf.apiservice.contracts()`. |
 | `contract(contract, timeout=None)`, `find_contracts(contract, timeout=None)` | As on `cf.apiservice`, on this endpoint only. |
-| `refresh_contracts()` | Forget the Schema Modules of this endpoint read on this connection. |
+| `refresh_contracts()` | Forget the contracts of this endpoint read on this connection. |
 
 `timeout=None` means `cf.apiservice.default_timeout`. A request answers in tens of milliseconds, so a timeout almost
 always means that the link was lost. A timeout cancels nothing on the Crazyflie.
@@ -148,8 +148,8 @@ cam.set_notify(True)
 ## Contracts
 
 The paths of an endpoint are grouped in namespaces, such as `wifi` or `stream`. A namespace can implement a
-*Schema Module*: a versioned contract, such as `bitcraze.wifi` 0.1, that says which paths it has and what they
-mean. Each endpoint lists its Schema Modules in its `meta` namespace. A script that asks for a contract, rather than
+*contract*: a versioned definition, such as `bitcraze.wifi` 0.1, that says which paths it has and what they
+mean. Each endpoint lists its contracts in its `meta` namespace. A script that asks for a contract, rather than
 for an endpoint and a namespace, works with any device that implements it:
 
 ```python
@@ -159,18 +159,18 @@ wifi.set('ssid', b'lab')
 wifi.cmd('connect')
 ```
 
-* A contract is written `id@major.minor`, or `id@major` for minor 0. A Schema Module serves it when it has the same
-  ID and the same major, and a minor at least the one asked for: `bitcraze.wifi@1.0` is served by 1.0 and 1.2, not
-  by 2.0. A major 0 is a contract still in development, and serves only its exact minor.
+* A contract is written `id@major.minor`, or `id@major` for minor 0. An endpoint serves it with a contract that
+  has the same ID and the same major, and a minor at least the one asked for: `bitcraze.wifi@1.0` is served by 1.0 and
+  1.2, not by 2.0. A major 0 is a contract still in development, and serves only its exact minor.
 * `contract()` returns a `ContractBinding`. Its `get()`, `get_typed()`, `set()` and `cmd()` are those of the endpoint,
   with paths relative to the namespace. `endpoint`, `namespace`, `contract_id` and `version` say where the contract
   was found and which version the endpoint implements, and `path('ssid')` gives the full path, `'wifi.ssid'`.
 * `contract()` raises `ContractNotFoundError` when no endpoint serves the contract, and `AmbiguousContractError`
   when several do: its `.matches` lists them, and `endpoint.contract()` searches one endpoint only.
-* Endpoints whose Schema Modules cannot be read, for example a deck that is not ready yet, are skipped with a
+* Endpoints whose contracts cannot be read, for example a deck that is not ready yet, are skipped with a
   warning in the log. `ContractNotFoundError.skipped` lists them with their error.
-* The Schema Modules of an endpoint are read the first time they are needed on a connection
-  (`meta.schema_module_count`, then `meta.schema_module` for each index), and kept until the connection ends. A
+* The contracts of an endpoint are read the first time they are needed on a connection
+  (`meta.contract_count`, then `meta.contract` for each index), and kept until the connection ends. A
   failed read is not kept. When a deck may have restarted with another firmware, `refresh_contracts()` makes the next
   search read them again. Like an endpoint, a binding belongs to the connection it was found on.
 * `binding.notified` is a `Caller` of the notifications of the namespace only, with paths relative to it.
@@ -178,7 +178,7 @@ wifi.cmd('connect')
 
 ### Trusted-write contracts
 
-Some contracts, such as `bitcraze.wifi` and `bitcraze.network`, are *trusted-write*: `SchemaModule.trusted_write` and
+Some contracts, such as `bitcraze.wifi` and `bitcraze.network`, are *trusted-write*: `Contract.trusted_write` and
 `ContractBinding.trusted_write` are `True`. The Crazyflie then serves their `set()` and `cmd()` requests only when they
 come over USB. Over the radio it refuses them with `TrustedLinkRequiredError` (the error code `ACCESS_DENIED`), and the
 request never reaches the device. Reading with `get()` works over any link. This keeps, for example, the WiFi

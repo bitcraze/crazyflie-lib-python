@@ -32,12 +32,12 @@ from cflib.crazyflie import wifi as wifi_module
 from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import Contract
 from cflib.crazyflie.apiservice import ContractBinding
 from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import CrazyflieApiserviceError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import FirmwareErrno
-from cflib.crazyflie.apiservice import SchemaModule
 from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import parse_contract_spec
 from cflib.crazyflie.wifi import AccessPoint
@@ -58,8 +58,8 @@ def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID):
     return bytes((len(ssid),)) + ssid + rssi.to_bytes(1, 'little', signed=True) + bytes((channel, auth)) + bssid
 
 
-WIFI_MODULE = SchemaModule('wifi', 'bitcraze.wifi', 0, 1, 1)
-NETWORK_MODULE = SchemaModule('network', 'bitcraze.network', 0, 1, 1)
+WIFI_CONTRACT = Contract('wifi', 'bitcraze.wifi', 0, 1, 1)
+NETWORK_CONTRACT = Contract('network', 'bitcraze.network', 0, 1, 1)
 
 
 class FakeEndpoint:
@@ -69,9 +69,9 @@ class FakeEndpoint:
     notified is the one of wifi.
     """
 
-    def __init__(self, path='deck:bcCam', modules=(WIFI_MODULE, NETWORK_MODULE)):
+    def __init__(self, path='deck:bcCam', contracts=(WIFI_CONTRACT, NETWORK_CONTRACT)):
         self.path = path
-        self.modules = list(modules)
+        self.contracts = list(contracts)
         self._apiservice = self
         self.callers = {}
         self.notify_supported = True
@@ -106,7 +106,7 @@ class FakeEndpoint:
 
     def contract(self, contract, timeout=None):
         spec = parse_contract_spec(contract)
-        found = [ContractBinding(self, module) for module in self.modules if module.satisfies(spec)]
+        found = [ContractBinding(self, served) for served in self.contracts if served.satisfies(spec)]
         if not found:
             raise ContractNotFoundError(spec)
         if len(found) > 1:
@@ -167,8 +167,8 @@ class StubApiservice:
     def contract(self, contract, timeout=None):
         self.contract_calls.append(contract)
         spec = parse_contract_spec(contract)
-        found = [ContractBinding(endpoint, module) for endpoint in self.endpoints_list
-                 for module in endpoint.modules if module.satisfies(spec)]
+        found = [ContractBinding(endpoint, served) for endpoint in self.endpoints_list
+                 for served in endpoint.contracts if served.satisfies(spec)]
         if not found:
             raise ContractNotFoundError(spec)
         if len(found) > 1:
@@ -213,7 +213,7 @@ class EndpointLookupTest(WifiTestBase):
         self.assertEqual(2, len(self.cf.apiservice.contract_calls))
 
     def test_paths_are_under_the_namespace_of_the_contract(self):
-        self.endpoint.modules = [SchemaModule('radio', 'bitcraze.wifi', 0, 1, 1)]
+        self.endpoint.contracts = [Contract('radio', 'bitcraze.wifi', 0, 1, 1)]
         self.endpoint.cmd_handlers['radio.disconnect'] = lambda: None
         self.wifi.disconnect()
         self.assertIn(('cmd', 'radio.disconnect'), self.endpoint.calls)
@@ -224,23 +224,23 @@ class EndpointLookupTest(WifiTestBase):
             self.wifi.state()
 
     def test_other_version_is_not_used(self):
-        self.endpoint.modules = [SchemaModule('wifi', 'bitcraze.wifi', 0, 2, 1)]
+        self.endpoint.contracts = [Contract('wifi', 'bitcraze.wifi', 0, 2, 1)]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
 
     def test_more_than_one_wifi_endpoint(self):
-        self.cf.apiservice.endpoints_list[0].modules = [WIFI_MODULE]
+        self.cf.apiservice.endpoints_list[0].contracts = [WIFI_CONTRACT]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
 
     def test_network_is_the_one_of_the_wifi_endpoint(self):
-        self.endpoint.modules = [WIFI_MODULE]
-        self.cf.apiservice.endpoints_list[0].modules = [NETWORK_MODULE]
+        self.endpoint.contracts = [WIFI_CONTRACT]
+        self.cf.apiservice.endpoints_list[0].contracts = [NETWORK_CONTRACT]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.ip_info()
 
     def test_network_paths_are_under_its_namespace(self):
-        self.endpoint.modules = [WIFI_MODULE, SchemaModule('net0', 'bitcraze.network', 0, 1, 1)]
+        self.endpoint.contracts = [WIFI_CONTRACT, Contract('net0', 'bitcraze.network', 0, 1, 1)]
         for path in ('address', 'prefix_len', 'gateway', 'dns'):
             self.endpoint.values['net0.ipv4.' + path] = self.endpoint.values['network.ipv4.' + path]
         self.wifi.ip_info()
@@ -248,7 +248,7 @@ class EndpointLookupTest(WifiTestBase):
 
     def test_network_lookup_is_redone_after_a_disconnect(self):
         self.wifi.ip_info()
-        self.endpoint.modules = [WIFI_MODULE]
+        self.endpoint.contracts = [WIFI_CONTRACT]
         self.wifi.ip_info()
         self.cf.disconnected.call('uri')
         with self.assertRaises(WifiNotAvailableError):

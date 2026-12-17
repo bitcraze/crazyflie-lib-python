@@ -22,10 +22,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-List the contracts (Schema Modules) the API Service endpoints serve, and use one.
+List the contracts the API Service endpoints serve, and use one.
 
     python3 apiservice_contracts.py
-        prints every Schema Module of every endpoint
+        prints every contract of every endpoint
     python3 apiservice_contracts.py bitcraze.wifi@0.1 state
         finds the endpoint and namespace that serve the contract, and reads
         a path relative to that namespace
@@ -61,7 +61,7 @@ logging.basicConfig(level=logging.ERROR)
 def print_contracts(apiservice):
     bindings = apiservice.contracts()
     if not bindings:
-        print('No endpoint lists a Schema Module')
+        print('No endpoint lists a contract')
     for b in bindings:
         major, minor = b.version
         trusted = '  trusted-write' if b.trusted_write else ''

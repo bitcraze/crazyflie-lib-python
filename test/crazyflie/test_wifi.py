@@ -54,8 +54,9 @@ from cflib.utils.callbacks import Caller
 BSSID = bytes((1, 2, 3, 4, 5, 6))
 
 
-def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID):
-    return bytes((len(ssid),)) + ssid + rssi.to_bytes(1, 'little', signed=True) + bytes((channel, auth)) + bssid
+def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID, extra=b''):
+    return (bytes((len(ssid),)) + ssid + rssi.to_bytes(1, 'little', signed=True) + bytes((channel, auth)) + bssid +
+            extra)
 
 
 WIFI_CONTRACT = Contract('wifi', 'bitcraze.wifi', 0, 1, 1)
@@ -272,6 +273,23 @@ class ScanTest(WifiTestBase):
         self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan(results)
         self.assertEqual(b'\xff\x00x', self.wifi.scan()[0].ssid)
 
+    def test_channel_width_and_center_freq(self):
+        # Channel 6 with the secondary channel above: 2447 MHz
+        results = [scan_result(b'wide', -40, extra=b'\x28\x8f\x09')]
+        self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan(results)
+        self.assertEqual([AccessPoint(b'wide', -40, 6, WifiAuth.WPA2_PSK, BSSID, 40, 2447)], self.wifi.scan())
+
+    def test_older_deck_without_channel_width(self):
+        results = [scan_result(b'old', -40)]
+        self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan(results)
+        ap = self.wifi.scan()[0]
+        self.assertEqual((0, 0), (ap.channel_width, ap.center_freq))
+
+    def test_fields_added_by_a_later_deck_are_ignored(self):
+        results = [scan_result(b'new', -40, extra=b'\x14\x85\x09\xaa\xbb')]
+        self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan(results)
+        self.assertEqual([AccessPoint(b'new', -40, 6, WifiAuth.WPA2_PSK, BSSID, 20, 2437)], self.wifi.scan())
+
     def test_busy_scan_start_is_retried(self):
         busy = [EndpointError(ApiserviceErrorCode.BUSY, 'WiFi busy, try again')] * 2
 
@@ -313,9 +331,13 @@ class ScanTest(WifiTestBase):
         self.assertEqual(3, len(polls))
 
     def test_malformed_scan_result(self):
-        self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan([b'\x05abc'])
-        with self.assertRaises(wifi_module.WifiError):
-            self.wifi.scan()
+        # Cut anywhere before the end of the BSSID
+        whole = scan_result(b'abc', -40)
+        for length in range(len(whole)):
+            self.endpoint.values['wifi.scan_state'] = 0
+            self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan([whole[:length]])
+            with self.assertRaises(wifi_module.WifiError, msg=length):
+                self.wifi.scan()
 
     def test_notification_callback_is_removed(self):
         self.endpoint.on_get['wifi.scan_state'] = lambda: self.endpoint.finish_scan([])

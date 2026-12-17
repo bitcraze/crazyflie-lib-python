@@ -497,7 +497,9 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
 | `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns` in use, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
 
 `AccessPoint` holds `ssid` (`bytes`, empty for a hidden network, since an SSID is not guaranteed to be UTF-8), `rssi`
-in dBm, `channel`, `auth` (a `WifiAuth`) and `bssid` (6 `bytes`).
+in dBm, `channel`, `auth` (a `WifiAuth`), `bssid` (6 `bytes`), and `channel_width` (20 or 40) and `center_freq`, both in
+MHz. The access point uses `center_freq` ± `channel_width` / 2. Both are 0 if the deck does not know
+or report them. Those of the network the deck is on are `channel_width` and `center_freq` of `WIFI_CONTRACT`.
 
 The deck reports a lost network within seconds: `state()` is then `FAILED` and `fail_reason()` is `LOST`. It tries to
 join the network again, and `fail_reason()` becomes `AP_NOT_FOUND` when it does not find it. On a weak link this can

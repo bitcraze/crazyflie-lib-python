@@ -129,12 +129,18 @@ class AccessPoint(NamedTuple):
 
     ssid is bytes, since an SSID is not guaranteed to be UTF-8, and empty for
     a hidden network. auth is a WifiAuth, or a plain int for an unknown value.
+
+    channel is the primary channel. channel_width (20 or 40) and center_freq
+    are in MHz and give the whole channel the access point uses: center_freq
+    +/- channel_width / 2. Both are 0 if the deck does not know or report them.
     """
     ssid: bytes
     rssi: int
     channel: int
     auth: Union[WifiAuth, int]
     bssid: bytes
+    channel_width: int = 0
+    center_freq: int = 0
 
 
 class IpInfo(NamedTuple):
@@ -175,14 +181,22 @@ def _enum_or_int(enum, value):
 
 
 def _decode_access_point(data):
-    """Decode a wifi.scan_result value: ssid_len, ssid, rssi, channel, auth, bssid"""
-    if len(data) < 1 or len(data) != 1 + data[0] + 9:
+    """Decode a wifi.scan_result value: ssid_len, ssid, rssi, channel, auth, bssid, channel_width, center_freq
+
+    Older decks stop after bssid, and later ones may add fields at the end,
+    which are ignored.
+    """
+    if len(data) < 1 or len(data) < 1 + data[0] + 9:
         raise WifiError('Malformed scan result of {} bytes'.format(len(data)))
     ssid_len = data[0]
     rest = data[1 + ssid_len:]
     rssi = int.from_bytes(rest[0:1], 'little', signed=True)
+    channel_width = center_freq = 0
+    if len(rest) >= 12:
+        channel_width = rest[9]
+        center_freq = int.from_bytes(rest[10:12], 'little')
     return AccessPoint(bytes(data[1:1 + ssid_len]), rssi, rest[1], _enum_or_int(WifiAuth, rest[2]),
-                       bytes(rest[3:9]))
+                       bytes(rest[3:9]), channel_width, center_freq)
 
 
 class Wifi:

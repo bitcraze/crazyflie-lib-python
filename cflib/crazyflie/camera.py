@@ -42,11 +42,14 @@ Values are in the units of the WiFi Camera Deck: see the docstring of each
 setting. The WiFi Camera Deck checks the meaning of a value, and rejects a
 bad one with EndpointError (INVALID_VALUE and a detail text). A manual
 setting that an auto mode controls, such as exposure while auto_exposure is
-on, is rejected with EndpointError (COMMAND_REJECTED).
+on, is rejected with EndpointError (COMMAND_REJECTED). While the WiFi Camera
+Deck restarts the video, it answers some settings with BUSY: set() sends the
+value again until the deck takes it, so it can block for longer then.
 """
 from __future__ import annotations
 
 import struct
+import time
 from typing import Any
 from typing import Callable
 from typing import Generic
@@ -56,7 +59,9 @@ from typing import TypeVar
 
 from .apiservice import AmbiguousContractError
 from .apiservice import ApiserviceError
+from .apiservice import ApiserviceErrorCode
 from .apiservice import ContractNotFoundError
+from .apiservice import EndpointError
 from .apiservice import UnexpectedResponseError
 from .apiservice import ValueType
 from .apiservice_codec import MalformedValueError
@@ -72,10 +77,13 @@ __all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSett
            'CAMERA_CONTRACT']
 
 # The contract this module speaks
-CAMERA_CONTRACT = 'bcCam.camera@0.1'
+CAMERA_CONTRACT = 'bcCam.camera@0.3'
 
 _INT_TYPES = frozenset((ValueType.U8, ValueType.I8, ValueType.U16, ValueType.I16, ValueType.U32,
                         ValueType.I32, ValueType.U64, ValueType.I64))
+
+# Wait between two SETs of a value that the WiFi Camera Deck answered BUSY
+_BUSY_RETRY_INTERVAL = 0.1
 
 T = TypeVar('T')
 
@@ -290,12 +298,26 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
         """Write the value to the WiFi Camera Deck.
 
         Raises TypeError or ValueError, with nothing sent, when the value
-        does not fit the setting.
+        does not fit the setting. When the WiFi Camera Deck answers BUSY, the
+        value is sent again until the timeout has passed since the first
+        try, and then EndpointError (BUSY) is raised.
         """
         if self.value_type in _INT_TYPES and isinstance(value, bool):
             raise TypeError('{} takes an int, not a bool'.format(self.path))
         wire_value = self._encode(value) if self._encode else value
-        self._camera.binding(timeout).set(self.path, wire_value, self.value_type, timeout)
+        binding = self._camera.binding(timeout)
+        start = time.monotonic()
+        while True:
+            try:
+                binding.set(self.path, wire_value, self.value_type, timeout)
+                return
+            except EndpointError as e:
+                if e.code != ApiserviceErrorCode.BUSY:
+                    raise
+                limit = self._camera._cf.apiservice.default_timeout if timeout is None else timeout
+                if time.monotonic() - start + _BUSY_RETRY_INTERVAL >= limit:
+                    raise
+            time.sleep(_BUSY_RETRY_INTERVAL)
 
 
 class Camera:

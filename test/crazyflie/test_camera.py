@@ -24,6 +24,7 @@
 """Tests of cf.camera against a mocked cf.apiservice"""
 import unittest
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
@@ -62,7 +63,7 @@ class CameraTestBase(unittest.TestCase):
 class LookupTest(CameraTestBase):
 
     def test_contract(self):
-        self.assertEqual(CAMERA_CONTRACT, 'bcCam.camera@0.1')
+        self.assertEqual(CAMERA_CONTRACT, 'bcCam.camera@0.3')
 
     def test_binding_is_looked_up_on_each_call(self):
         self.assertIs(self.camera.binding(), self.binding)
@@ -243,9 +244,10 @@ class GetSetTest(CameraTestBase):
             self.camera.color.set(True)
 
     def test_endpoint_errors_pass_through(self):
-        self.binding.set.side_effect = EndpointError(ApiserviceErrorCode.BUSY, 'auto exposure is on')
+        self.binding.set.side_effect = EndpointError(ApiserviceErrorCode.COMMAND_REJECTED, 'auto exposure is on')
         with self.assertRaises(EndpointError):
             self.camera.exposure.set(10000)
+        self.assertEqual(self.binding.set.call_count, 1)
 
     def test_set_through_a_real_codec_rejects_out_of_range(self):
         # The range check is the codec's: run the setting against it
@@ -256,6 +258,54 @@ class GetSetTest(CameraTestBase):
             self.camera.white_balance_red_gain.set(70000)
         with self.assertRaises(TypeError):
             self.camera.white_balance_red_gain.set(1.5)
+
+
+class FakeClock:
+    """time.monotonic() and time.sleep() of camera.py, without waiting"""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class BusyRetryTest(CameraTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.cf.apiservice.default_timeout = 3.0
+        self.clock = FakeClock()
+        patcher = patch('cflib.crazyflie.camera.time', self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def busy(self):
+        return EndpointError(ApiserviceErrorCode.BUSY, 'video restarting')
+
+    def test_busy_is_sent_again_until_taken(self):
+        self.binding.set.side_effect = [self.busy(), self.busy(), None]
+        self.camera.color.set(False)
+        self.assertEqual(self.binding.set.call_count, 3)
+        self.binding.set.assert_called_with('color', False, ValueType.BOOL, None)
+
+    def test_busy_at_the_default_timeout_raises(self):
+        self.binding.set.side_effect = self.busy()
+        with self.assertRaises(EndpointError) as cm:
+            self.camera.color.set(False)
+        self.assertEqual(cm.exception.code, ApiserviceErrorCode.BUSY)
+        self.assertLessEqual(self.clock.now, 3.0)
+        self.assertGreater(self.clock.now, 2.9)
+
+    def test_busy_at_the_given_timeout_raises(self):
+        self.binding.set.side_effect = self.busy()
+        with self.assertRaises(EndpointError):
+            self.camera.color.set(False, timeout=0.5)
+        self.assertLessEqual(self.clock.now, 0.5)
+        self.binding.set.assert_called_with('color', False, ValueType.BOOL, 0.5)
 
 
 class FramingTest(CameraTestBase):

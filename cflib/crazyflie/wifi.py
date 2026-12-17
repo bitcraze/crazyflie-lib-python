@@ -40,8 +40,8 @@ The deck is the API Service endpoint that serves the WIFI_CONTRACT contract,
 whatever the namespace it mounts it at. Its address on the network comes from
 the NETWORK_CONTRACT contract of the same endpoint. connect() uses the deck's
 default modes: a station that gets its address with DHCP. Both contracts are
-trusted-write: the calls that change something (all but state(), ip_info()
-and country()) need a USB connection, and raise TrustedLinkRequiredError over
+trusted-write: the calls that change something (all but state(),
+fail_reason(), ip_info() and country()) need a USB connection, and raise TrustedLinkRequiredError over
 the radio.
 
 Set the country the deck is used in before scanning or connecting: it decides
@@ -93,7 +93,8 @@ class WifiState(IntEnum):
     """State of the WiFi link of the deck, the values of state in bitcraze.wifi.
 
     DISCONNECTED is the contract's idle. Whether the deck has an address is
-    not part of it: see ip_info().
+    not part of it: see ip_info(). FAILED is a join that failed or a network
+    that was lost, see fail_reason(): the deck keeps trying to join it.
     """
     DISCONNECTED = 0
     CONNECTING = 1
@@ -108,6 +109,7 @@ class WifiFailReason(IntEnum):
     AUTHENTICATION_FAILED = 2
     AP_START_FAILED = 3
     OTHER = 4
+    LOST = 5  # The network was lost after the deck had joined it
 
 
 class WifiAuth(IntEnum):
@@ -274,31 +276,35 @@ class Wifi:
         """Join the stored network and wait until the deck has an IP address.
 
         Returns the IP address. On a failed join WifiConnectError is raised,
-        and the deck keeps retrying until disconnect() is called. At the
-        timeout the deck is stopped with disconnect() and TimeoutError is
-        raised.
+        and the deck keeps retrying until disconnect() is called. A network
+        that is lost again before the deck has an address is waited for, as
+        on a weak link it often comes back. At the timeout the deck is stopped
+        with disconnect() and TimeoutError is raised.
         """
         wifi = self._binding()
         network = self._network()
         deadline = time.monotonic() + timeout
 
         def joined():
-            # The link comes up first, then the network gets its address
+            # The link comes up first, then the network gets its address.
+            # Returns the reason of a failed join.
             state = wifi.get('state')
             if state == WifiState.FAILED:
-                return state
+                reason = self.fail_reason()
+                # NONE: the deck joined since the state was read
+                return None if reason in (WifiFailReason.LOST, WifiFailReason.NONE) else reason
             if state == WifiState.CONNECTED and network.get('ipv4.state') == _IPV4_STATE_UP:
-                return state
+                return WifiFailReason.NONE
             return None
 
         try:
-            state = self._wait([(wifi, 'state'), (network, 'ipv4.state')], joined, lambda: wifi.cmd('connect'),
-                               deadline, 'No IP address within {} s'.format(timeout))
+            reason = self._wait([(wifi, 'state'), (network, 'ipv4.state')], joined, lambda: wifi.cmd('connect'),
+                                deadline, 'No IP address within {} s'.format(timeout))
         except TimeoutError:
             self._stop(wifi)
             raise
-        if state == WifiState.FAILED:
-            raise WifiConnectError(_enum_or_int(WifiFailReason, wifi.get('fail_reason')))
+        if reason != WifiFailReason.NONE:
+            raise WifiConnectError(reason)
         return IPv4Address(network.get('ipv4.address'))
 
     def disconnect(self) -> None:
@@ -308,6 +314,15 @@ class Wifi:
     def state(self) -> WifiState:
         """The current connection state"""
         return _enum_or_int(WifiState, self._binding().get('state'))
+
+    def fail_reason(self) -> WifiFailReason:
+        """Why the link last failed, NONE if it has not since connect() or since the deck last joined.
+
+        LOST is a network that the deck had joined. The deck tries to join it
+        again, and reports why that fails instead, such as AP_NOT_FOUND, some
+        seconds later.
+        """
+        return _enum_or_int(WifiFailReason, self._binding().get('fail_reason'))
 
     def ip_info(self) -> IpInfo:
         """The current IP address, netmask, gateway and DNS server"""

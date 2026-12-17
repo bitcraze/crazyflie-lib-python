@@ -493,10 +493,15 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
 | `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. The deck joins as a station and gets its address with DHCP, its default modes. |
 | `disconnect()` | `None` | Leave the network. |
 | `state()` | `WifiState` | State of the WiFi link: `DISCONNECTED`, `CONNECTING`, `CONNECTED` or `FAILED`. Whether the deck has an address is not part of it. |
+| `fail_reason()` | `WifiFailReason` | Why the link last failed, `NONE` if it has not: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED`, `AP_START_FAILED`, `OTHER`, or `LOST` for a network that was lost after the deck had joined it. |
 | `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns` in use, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
 
 `AccessPoint` holds `ssid` (`bytes`, empty for a hidden network, since an SSID is not guaranteed to be UTF-8), `rssi`
 in dBm, `channel`, `auth` (a `WifiAuth`) and `bssid` (6 `bytes`).
+
+The deck reports a lost network within seconds: `state()` is then `FAILED` and `fail_reason()` is `LOST`. It tries to
+join the network again, and `fail_reason()` becomes `AP_NOT_FOUND` when it does not find it. On a weak link this can
+also happen for a moment while the network is still there. `connect()` waits through it until its timeout.
 
 The deck keeps the credentials in RAM only, so they are set again after the deck is powered on. It never returns the
 password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`, also when
@@ -507,7 +512,8 @@ raises.
 `cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The address of the deck
 comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@0.1`) on the same endpoint. Both contracts are
 trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
-`TrustedLinkRequiredError` over the radio. `state()` and `ip_info()` work over any link.
+`TrustedLinkRequiredError` over the radio. `state()`, `fail_reason()` and `ip_info()`
+work over any link.
 
 The errors, in `cflib.crazyflie.wifi`:
 

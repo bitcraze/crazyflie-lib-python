@@ -409,6 +409,37 @@ class ConnectTest(WifiTestBase):
         self.assertEqual(WifiFailReason.AUTHENTICATION_FAILED, ctx.exception.reason)
         self.assertNotIn(('cmd', 'wifi.disconnect'), self.endpoint.calls)
 
+    def test_a_network_lost_before_the_address_is_waited_for(self):
+        # Joined, then lost, then back with an address
+        states = [(WifiState.CONNECTED, WifiFailReason.NONE), (WifiState.FAILED, WifiFailReason.LOST),
+                  (WifiState.FAILED, WifiFailReason.LOST), (WifiState.CONNECTED, WifiFailReason.NONE)]
+
+        def poll():
+            self.endpoint.values['wifi.state'], self.endpoint.values['wifi.fail_reason'] = states.pop(0)
+            if not states:
+                self.endpoint.on_get.clear()
+                self.endpoint.network_up()
+        self.endpoint.on_get['wifi.state'] = poll
+        self.assertEqual(IPv4Address('192.168.1.5'), self.wifi.connect())
+        self.assertNotIn(('cmd', 'wifi.disconnect'), self.endpoint.calls)
+
+    def test_a_network_lost_and_not_found_again_fails(self):
+        reasons = [WifiFailReason.LOST, WifiFailReason.LOST, WifiFailReason.AP_NOT_FOUND]
+
+        def poll():
+            self.endpoint.values['wifi.state'] = WifiState.FAILED
+            self.endpoint.values['wifi.fail_reason'] = reasons.pop(0)
+        self.endpoint.on_get['wifi.state'] = poll
+        with self.assertRaises(WifiConnectError) as ctx:
+            self.wifi.connect()
+        self.assertEqual(WifiFailReason.AP_NOT_FOUND, ctx.exception.reason)
+
+    def test_a_network_that_stays_lost_times_out(self):
+        self.fail_with(WifiFailReason.LOST)
+        with self.assertRaises(TimeoutError):
+            self.wifi.connect(timeout=0.05)
+        self.assertEqual(('cmd', 'wifi.disconnect'), self.endpoint.calls[-1])
+
     def test_unknown_fail_reason_is_an_int(self):
         self.fail_with(42)
         with self.assertRaises(WifiConnectError) as ctx:
@@ -446,6 +477,13 @@ class StateTest(WifiTestBase):
 
     def test_ap_start_fail_reason(self):
         self.assertEqual(WifiFailReason.AP_START_FAILED, WifiFailReason(3))
+
+    def test_fail_reason(self):
+        self.assertIs(WifiFailReason.NONE, self.wifi.fail_reason())
+        self.endpoint.values['wifi.fail_reason'] = 5
+        self.assertIs(WifiFailReason.LOST, self.wifi.fail_reason())
+        self.endpoint.values['wifi.fail_reason'] = 42
+        self.assertEqual(42, self.wifi.fail_reason())
 
     def test_ip_info(self):
         self.endpoint.values.update({

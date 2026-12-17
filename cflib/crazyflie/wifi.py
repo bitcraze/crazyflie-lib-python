@@ -205,6 +205,8 @@ class Wifi:
         The scan covers the channels of the country, see set_country(). Raises
         TimeoutError if the scan does not finish within timeout seconds, and
         WifiScanError if the deck reports a failed scan.
+
+        The deck only scans while it is disconnected.
         """
         wifi = self._binding()
         deadline = time.monotonic() + timeout

@@ -488,7 +488,7 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `scan(timeout=15)` | `list[AccessPoint]` | Scan and return the access points found, strongest first. |
+| `scan(timeout=15)` | `list[AccessPoint]` | Scan and return the access points found, strongest first. The deck only scans while it is disconnected. |
 | `set_credentials(ssid, password)` | `None` | Store the network to join on the deck. `ssid` is `bytes`, or a `str` that is encoded as UTF-8, 1 to 32 bytes. `password` is 8 to 63 characters, or empty for an open network. |
 | `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. The deck joins as a station and gets its address with DHCP, its default modes. |
 | `disconnect()` | `None` | Leave the network. |

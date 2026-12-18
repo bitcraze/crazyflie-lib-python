@@ -50,7 +50,7 @@ __all__ = ['ValueType', 'TypedValue', 'UnknownValue', 'MessageKind',
            'parse_response', 'decode_notify', 'fragment', 'Reassembler',
            'Contract', 'ContractSpec', 'parse_contract_spec', 'decode_contract',
            'CONTRACT_TRUSTED_WRITE', 'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
-           'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_SCRIPT_NAME',
+           'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_TARGET_CONTRACT_ID', 'MAX_SCRIPT_NAME',
            'check_script_name', 'check_step_path', 'ContractTarget', 'script_id_of',
            'encode_script_id', 'decode_script_id', 'encode_step', 'decode_step',
            'decode_steps',
@@ -503,6 +503,8 @@ STEP_SECRET = 0x01
 STORE_ENDPOINT_PATH = 'cf:stm32'
 # Longest endpoint path a script ID can hold
 MAX_TARGET_PATH = 27
+# Longest contract ID of a contract target, in bytes (bitcraze.storage 0.3)
+MAX_TARGET_CONTRACT_ID = 24
 # Longest script name, in bytes, for new scripts. A validation limit, not a
 # wire one: script IDs from the store are decoded whatever their name length.
 MAX_SCRIPT_NAME = 40
@@ -556,10 +558,11 @@ class Step(NamedTuple):
 
 
 class ContractTarget(NamedTuple):
-    """A contract target of a script: every endpoint that serves this contract.
+    """A contract target of a script: the endpoint that serves this contract.
 
-    This library cannot write scripts for contract targets yet, but decodes
-    them in what the store lists and reports.
+    The store sends the script to an endpoint that serves contract_id at the
+    same major and at least this minor, with the namespace it mounts the
+    contract at before each step's path. Written with bitcraze.storage 0.3.
     """
     contract_id: str
     major: int
@@ -587,12 +590,24 @@ def check_step_path(path):
 
 
 def encode_script_id(target, name=''):
-    """Encode the script ID of the script name of endpoint path target.
+    """Encode the script ID of the script name of target.
 
-    target must be printable ASCII (0x20..0x7e), 1 to 27 bytes, and not the
-    store's own endpoint cf:stm32. Raises ValueError otherwise.
+    target is an endpoint path, printable ASCII (0x20..0x7e), 1 to 27 bytes,
+    and not the store's own endpoint cf:stm32; or a ContractTarget, whose
+    contract ID is printable ASCII, 1 to 24 bytes, and whose version numbers
+    are 0 to 255. Raises ValueError otherwise.
     """
     check_script_name(name)
+    if isinstance(target, ContractTarget):
+        contract_id = encode_path(target.contract_id)
+        if len(contract_id) - 1 > MAX_TARGET_CONTRACT_ID:
+            raise ValueError('Contract ID {!r} is longer than {} bytes'.format(
+                target.contract_id, MAX_TARGET_CONTRACT_ID))
+        if any(c < 0x20 or c > 0x7e for c in contract_id[1:]):
+            raise ValueError('Contract ID {!r} must be printable ASCII'.format(target.contract_id))
+        if not (0 <= target.major <= 0xff and 0 <= target.minor <= 0xff):
+            raise ValueError('Contract versions are 0..255: {}'.format(target))
+        return script_id_of(target, name)
     path = encode_path(target)
     if len(path) - 1 > MAX_TARGET_PATH:
         raise ValueError('Endpoint path {!r} is longer than {} bytes'.format(target, MAX_TARGET_PATH))

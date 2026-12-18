@@ -194,7 +194,7 @@ A deck forgets its settings when it powers down. *API storage* keeps them in the
 scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
-of a connection checks that `cf:stm32` serves `bitcraze.storage` 0.1 or 0.2 (the versions in `STORE_VERSIONS`), under
+of a connection checks that `cf:stm32` serves `bitcraze.storage` 0.1, 0.2 or 0.3 (the versions in `STORE_VERSIONS`), under
 the namespace `storage`, and raises `StoreVersionError` otherwise: another version needs a newer cflib.
 
 ### Recording a script
@@ -444,11 +444,29 @@ A result without records is not a success: a script that never ran, or an unknow
 `ran` and `ok` are `False`. `RunResults.ok` is `False` too when it has no scripts at all, as after `run_all()` on
 an empty store.
 
-This library writes scripts for endpoint targets only. A store can also hold scripts for a *contract target*,
-every endpoint that serves a contract, written by a newer client. `scripts()` and `run_all()` list and report them
-with a `ContractTarget(contract_id, major, minor)` as their target, printed as for example
-`contract bitcraze.wifi@1.0`, and `results()` takes such a `ContractTarget`; `ScriptInfo.script_id` gives their raw
-script ID. The other calls take endpoint targets only (`TypeError`).
+### Scripts for a contract
+
+From `bitcraze.storage` 0.3, a script can target a *contract* rather than one endpoint. Record it with a
+`ContractBinding`, such as `cf.camera.binding()`, in place of the endpoint. Its paths are then relative to the
+contract:
+
+```python
+with cf.apiservice.storage.stored(cf.camera.binding()) as script:
+    script.set('auto_exposure', False)
+    script.set('exposure', 10000, ValueType.U32)
+```
+
+The Crazyflie sends the script to whichever endpoint serves the contract, with the namespace that endpoint mounts
+it at before each path: here `camera.auto_exposure` and `camera.exposure` on the WiFi Camera Deck. The script
+targets the version the binding was found with (`ContractBinding.spec`, `bcCam.camera@1.0` for `cf.camera`). An
+endpoint serves it when it has the same major and at least that minor, so a deck with `bcCam.camera` 1.2 runs it
+too. The namespace counts toward each step's size against the endpoint's `max_request`, as it is sent with it.
+
+`scripts()` and `run_all()` list and report these scripts with a `ContractTarget(contract_id, major, minor)` as
+their target, printed as for example `contract bcCam.camera@1.0`. `read()`, `run()`, `results()` and `delete()`
+take a `ContractTarget` or a `ContractBinding` as their target. A store older than 0.3 cannot write them:
+`commit()` raises `StoreVersionError`. Such a store deletes the scripts it cannot read at boot, so after a
+firmware downgrade they are gone.
 
 ## Values
 

@@ -530,7 +530,7 @@ class ApiserviceEndpoint:
         Contract.satisfies() for the version rule.
         """
         spec = parse_contract_spec(contract)
-        return [ContractBinding(self, served) for served in self.contracts(timeout)
+        return [ContractBinding(self, served, spec) for served in self.contracts(timeout)
                 if served.satisfies(spec)]
 
     def contract(self, contract, timeout=None):
@@ -582,11 +582,19 @@ class ContractBinding:
     get('ssid') reads wifi.ssid. The calls are those of ApiserviceEndpoint,
     with the same timeouts and errors. A binding is valid for the connection
     it was found on.
+
+    spec is the ContractSpec the binding was found with, such as
+    bcCam.camera@1.0, or without one the version the endpoint serves. A
+    script stored for the binding targets that version, see
+    cflib.crazyflie.apiservice_storage.
     """
 
-    def __init__(self, endpoint, contract):
+    def __init__(self, endpoint, contract, spec=None):
         self.endpoint = endpoint
         self.contract = contract
+        if spec is None:
+            spec = ContractSpec(contract.contract_id, contract.major, contract.minor)
+        self.spec = spec
 
     @property
     def namespace(self):
@@ -764,7 +772,7 @@ class Apiservice:
                 logger.warning('API Service: contracts of %s skipped: %s', endpoint.path, e)
                 skipped.append((endpoint, e))
                 continue
-            bindings += [ContractBinding(endpoint, contract) for contract in contracts
+            bindings += [ContractBinding(endpoint, contract, spec) for contract in contracts
                          if spec is None or contract.satisfies(spec)]
         return bindings, skipped
 

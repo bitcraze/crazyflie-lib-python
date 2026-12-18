@@ -45,7 +45,7 @@ versioned and mounted at a namespace. contract() finds the endpoint and
 namespace that serve a contract and returns a ContractBinding, whose paths are
 relative to that namespace:
 
-    wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+    wifi = scf.cf.apiservice.contract('bitcraze.wifi@1.0')
     wifi.set('ssid', b'lab')
     wifi.cmd('connect')
 

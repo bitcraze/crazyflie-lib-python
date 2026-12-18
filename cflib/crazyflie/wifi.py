@@ -73,8 +73,8 @@ __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'Wifi
 logger = logging.getLogger(__name__)
 
 # The contracts this module speaks
-WIFI_CONTRACT = 'bitcraze.wifi@0.1'
-NETWORK_CONTRACT = 'bitcraze.network@0.1'
+WIFI_CONTRACT = 'bitcraze.wifi@1.0'
+NETWORK_CONTRACT = 'bitcraze.network@1.0'
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5

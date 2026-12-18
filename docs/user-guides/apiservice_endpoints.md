@@ -57,7 +57,7 @@ The calls block and raise an exception on failure, with a timeout on every call.
 |--------|-------------|
 | `endpoints(timeout=None)` | The list of `ApiserviceEndpoint` of this connection. |
 | `endpoint(path, timeout=None)` | The endpoint with this path, for example `'deck:bcCam'`. Raises `UnknownEndpointError`. |
-| `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'bitcraze.wifi@0.1'`. See [Contracts](#contracts). |
+| `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'bitcraze.wifi@1.0'`. See [Contracts](#contracts). |
 | `find_contracts(contract, timeout=None)` | Every `ContractBinding` that serves a contract, on every endpoint. |
 | `contracts(timeout=None)` | A `ContractBinding` for every contract of every endpoint. `ApiserviceEndpoint.contracts()` returns `Contract` objects instead. |
 | `refresh_contracts()` | Forget the contracts read on this connection, so that the next search reads them again. |
@@ -148,12 +148,12 @@ cam.set_notify(True)
 ## Contracts
 
 The paths of an endpoint are grouped in namespaces, such as `wifi` or `stream`. A namespace can implement a
-*contract*: a versioned definition, such as `bitcraze.wifi` 0.1, that says which paths it has and what they
+*contract*: a versioned definition, such as `bitcraze.wifi` 1.0, that says which paths it has and what they
 mean. Each endpoint lists its contracts in its `meta` namespace. A script that asks for a contract, rather than
 for an endpoint and a namespace, works with any device that implements it:
 
 ```python
-wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+wifi = scf.cf.apiservice.contract('bitcraze.wifi@1.0')
 print(wifi.get('state'))           # reads wifi.state on the endpoint that serves the contract
 wifi.set('ssid', b'lab')
 wifi.cmd('connect')
@@ -511,8 +511,8 @@ password. After `connect()` the deck keeps rejoining the network if it is lost, 
 raises.
 
 `cf.wifi` finds the deck the first time it is used on a connection: the one endpoint that serves the contract
-`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The address of the deck
-comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@0.1`) on the same endpoint. Both contracts are
+`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@1.0`), see [Contracts](#contracts). The address of the deck
+comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@1.0`) on the same endpoint. Both contracts are
 trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
 `TrustedLinkRequiredError` over the radio. `state()`, `fail_reason()` and `ip_info()`
 work over any link.
@@ -523,7 +523,7 @@ The errors, in `cflib.crazyflie.wifi`:
 |-----------|------|
 | `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `AP_START_FAILED` or `OTHER`. |
 | `WifiScanError` | The deck reported a failed scan. |
-| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`, or that endpoint does not serve `bitcraze.network@0.1`. |
+| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@1.0`, or that endpoint does not serve `bitcraze.network@1.0`. |
 | `TimeoutError` | The scan or the join did not finish in time. |
 
 They derive from `WifiError`, except `TimeoutError`. The errors of `cf.apiservice` are raised as they are, for example

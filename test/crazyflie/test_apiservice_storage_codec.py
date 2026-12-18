@@ -36,7 +36,6 @@ from cflib.crazyflie.apiservice_codec import check_step_path
 from cflib.crazyflie.apiservice_codec import ContractTarget
 from cflib.crazyflie.apiservice_codec import decode_read
 from cflib.crazyflie.apiservice_codec import decode_results
-from cflib.crazyflie.apiservice_codec import decode_schema_modules
 from cflib.crazyflie.apiservice_codec import decode_script_id
 from cflib.crazyflie.apiservice_codec import decode_script_list
 from cflib.crazyflie.apiservice_codec import decode_step
@@ -275,25 +274,6 @@ class AnswersTest(unittest.TestCase):
             with self.subTest(data=bad):
                 with self.assertRaises(MalformedValueError):
                     decode_results(bad)
-
-
-class SchemaModulesTest(unittest.TestCase):
-
-    def test_golden(self):
-        # From the firmware test testSchemaModulesGoldenBytes
-        data = b'\x01\x07storage\x10bitcraze.storage\x00\x01'
-        self.assertEqual([('storage', 'bitcraze.storage', 0, 1)], decode_schema_modules(data))
-
-    def test_several_modules(self):
-        data = b'\x02\x04meta\x0dbitcraze.meta\x02\x03\x07storage\x10bitcraze.storage\x00\x09'
-        self.assertEqual([('meta', 'bitcraze.meta', 2, 3), ('storage', 'bitcraze.storage', 0, 9)],
-                         decode_schema_modules(data))
-
-    def test_malformed(self):
-        for data in (b'', b'\x01', b'\x01\x01a\x01b\x00', b'\x01\x01a\x01b\x00\x01\xff', b'\x02\x01a\x01b\x00\x01'):
-            with self.subTest(data=data):
-                with self.assertRaises(MalformedValueError):
-                    decode_schema_modules(data)
 
 
 class FirmwareVectorsTest(unittest.TestCase):

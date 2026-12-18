@@ -26,12 +26,18 @@ Print the changes an API Service endpoint reports, until Ctrl-C.
 
     python3 apiservice_notify.py
         prints the changes of deck:bcCam
-    python3 apiservice_notify.py deck:bcCam --set stream.max_mjpeg_quality 60
+    python3 apiservice_notify.py deck:bcCam --set PATH VALUE
         also writes a path once subscribed, to show the changes it causes.
         The value is converted to the type the path has now, or to the type
         given with --type (for example --type u8)
 
 The URI comes from --uri, or the CFLIB_URI environment variable.
+
+The WiFi Camera Deck reports the changes of its WiFi link and network:
+wifi.state, wifi.fail_reason, wifi.ap_clients, wifi.scan_state and
+network.ipv4.state. To see some, run this script while the deck joins or
+leaves its network, for example by turning the access point off and on.
+The camera settings report no changes.
 """
 import argparse
 import logging
@@ -94,7 +100,7 @@ def main():
     parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
                         help='Crazyflie URI (default: CFLIB_URI or radio://0/80/2M/E7E7E7E7E7)')
     parser.add_argument('--set', nargs=2, metavar=('PATH', 'VALUE'),
-                        help='path to write once subscribed, for example stream.max_mjpeg_quality 60')
+                        help='path to write once subscribed')
     parser.add_argument('--type', dest='type_name', choices=[t.name.lower() for t in ValueType],
                         help='wire type of the value to write (default: the type the path has now)')
     parser.add_argument('endpoint', nargs='?', default='deck:bcCam',

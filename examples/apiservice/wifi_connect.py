@@ -25,9 +25,16 @@
 Connect the WiFi Camera Deck to a WiFi network.
 
     python3 wifi_connect.py
-    python3 wifi_connect.py --uri usb://0
+    python3 wifi_connect.py --uri usb://0 --country SE
 
 The URI comes from --uri, or the CFLIB_URI environment variable.
+
+The country the deck is used in comes from --country, or is asked for. It
+decides which WiFi channels the deck may use, so it is sent before the scan.
+
+The deck first leaves the network it is on, if any, since it refuses to scan
+while it is on a network or tries to join one. It stays disconnected if the
+script is stopped before a new network is joined.
 
 The deck scans for access points, the user picks a network from the list and
 enters its password, and the credentials are sent to the deck. The deck then
@@ -113,19 +120,32 @@ def ask_password(ap):
 
 def main():
     parser = argparse.ArgumentParser(description='Connect the WiFi Camera Deck to a WiFi network.')
-    parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
-                        help='Crazyflie URI (default: CFLIB_URI or radio://0/80/2M/E7E7E7E7E7)')
+    parser.add_argument('--uri', default=uri_helper.uri_from_env(default='usb://0'),
+                        help='Crazyflie URI (default: CFLIB_URI or usb://0)')
+    parser.add_argument('--country',
+                        help='country the deck is used in, such as SE or US (asked if not given)')
     parser.add_argument('--scan-timeout', type=float, default=15.0,
                         help='scan timeout in seconds (default: 15)')
     parser.add_argument('--connect-timeout', type=float, default=30.0,
                         help='timeout in seconds to join the network and get an IP address (default: 30)')
     args = parser.parse_args()
 
+    country = args.country
+    if country is None:
+        country = input('Country the deck is used in, such as SE or US (WW for anywhere): ')
+    country = country.strip().upper()
+
     cflib.crtp.init_drivers()
 
     with SyncCrazyflie(args.uri, cf=Crazyflie(rw_cache='./cache')) as scf:
         wifi = scf.cf.wifi
         try:
+            # Leave the current network, and stop any attempts to rejoin it, so that the deck is free to scan
+            wifi.disconnect()
+
+            # The country decides which channels the deck scans and joins on, so set it before the scan
+            wifi.set_country(country)
+
             print('Scanning...')
             aps = networks(wifi.scan(timeout=args.scan_timeout))
             if not aps:

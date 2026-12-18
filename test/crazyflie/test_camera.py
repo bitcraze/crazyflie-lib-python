@@ -24,21 +24,23 @@
 """Tests of cf.camera against a mocked cf.apiservice"""
 import unittest
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
+from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
+from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import MalformedValueError
 from cflib.crazyflie.apiservice import TypedValue
 from cflib.crazyflie.apiservice import UnexpectedResponseError
-from cflib.crazyflie.apiservice import UnknownEndpointError
 from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_storage import path_script_name
 from cflib.crazyflie.camera import Camera
+from cflib.crazyflie.camera import CAMERA_CONTRACT
 from cflib.crazyflie.camera import CameraFraming
 from cflib.crazyflie.camera import CameraNotFoundError
 from cflib.crazyflie.camera import CameraSetting
-from cflib.crazyflie.camera import ENDPOINT_PATH
 from cflib.crazyflie.camera import Factor
 from cflib.crazyflie.camera import GAMMA_INPUTS
 from cflib.crazyflie.camera import LensShadingGains
@@ -50,39 +52,46 @@ class CameraTestBase(unittest.TestCase):
 
     def setUp(self):
         self.cf = MagicMock()
-        self.endpoint = MagicMock()
-        self.cf.apiservice.endpoint.return_value = self.endpoint
+        # The binding of the camera contract, and the endpoint of the deck behind it
+        self.binding = MagicMock()
+        self.endpoint = self.binding.endpoint
+        self.cf.apiservice.contract.return_value = self.binding
         self.camera = Camera(self.cf)
 
     def remove_deck(self):
-        self.cf.apiservice.endpoint.side_effect = UnknownEndpointError('none')
+        self.cf.apiservice.contract.side_effect = ContractNotFoundError(CAMERA_CONTRACT)
 
 
-class EndpointTest(CameraTestBase):
+class LookupTest(CameraTestBase):
 
-    def test_endpoint_path(self):
-        self.assertEqual(ENDPOINT_PATH, 'deck:bcCam')
+    def test_contract(self):
+        self.assertEqual(CAMERA_CONTRACT, 'bcCam.camera@1.0')
 
-    def test_endpoint_is_looked_up_on_each_call(self):
+    def test_binding_is_looked_up_on_each_call(self):
+        self.assertIs(self.camera.binding(), self.binding)
+        self.assertIs(self.camera.binding(timeout=1.5), self.binding)
+        self.assertEqual(self.cf.apiservice.contract.call_count, 2)
+        self.cf.apiservice.contract.assert_called_with(CAMERA_CONTRACT, 1.5)
+
+    def test_endpoint_is_the_one_of_the_binding(self):
         self.assertIs(self.camera.endpoint(), self.endpoint)
-        self.assertIs(self.camera.endpoint(timeout=1.5), self.endpoint)
-        self.assertEqual(self.cf.apiservice.endpoint.call_count, 2)
-        self.cf.apiservice.endpoint.assert_called_with(ENDPOINT_PATH, 1.5)
 
     def test_missing_deck_raises_camera_not_found(self):
         self.remove_deck()
         with self.assertRaises(CameraNotFoundError):
+            self.camera.binding()
+        with self.assertRaises(CameraNotFoundError):
             self.camera.endpoint()
 
-    def test_camera_not_found_is_an_unknown_endpoint_error(self):
-        self.remove_deck()
-        with self.assertRaises(UnknownEndpointError):
-            self.camera.endpoint()
+    def test_more_than_one_deck_raises_camera_not_found(self):
+        self.cf.apiservice.contract.side_effect = AmbiguousContractError(CAMERA_CONTRACT, [])
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.binding()
 
     def test_other_errors_pass_through(self):
-        self.cf.apiservice.endpoint.side_effect = ApiserviceDisconnectedError('gone')
+        self.cf.apiservice.contract.side_effect = ApiserviceDisconnectedError('gone')
         with self.assertRaises(ApiserviceDisconnectedError):
-            self.camera.endpoint()
+            self.camera.binding()
 
 
 class PresenceTest(CameraTestBase):
@@ -109,7 +118,7 @@ class PresenceTest(CameraTestBase):
         self.assertFalse(self.camera.is_ready())
 
     def test_disconnect_is_not_hidden(self):
-        self.cf.apiservice.endpoint.side_effect = ApiserviceDisconnectedError('gone')
+        self.cf.apiservice.contract.side_effect = ApiserviceDisconnectedError('gone')
         with self.assertRaises(ApiserviceDisconnectedError):
             self.camera.is_present()
 
@@ -120,6 +129,7 @@ FIRMWARE_TABLE = {
     'framing': (ValueType.BYTES, True),
     'mirror': (ValueType.BOOL, True),
     'flip': (ValueType.BOOL, True),
+    'jpeg_quality': (ValueType.U8, True),
     'auto_exposure': (ValueType.BOOL, True),
     'auto_exposure_target': (ValueType.U8, True),
     'auto_exposure_detect_range': (ValueType.U8, True),
@@ -153,6 +163,12 @@ FIRMWARE_TABLE = {
     'gamma': (ValueType.BYTES, True),
     'lens_shading': (ValueType.BOOL, True),
     'lens_shading_gains': (ValueType.BYTES, True),
+    'frames_encoded': (ValueType.U32, False),
+    'frames_sent': (ValueType.U32, False),
+    'frames_dropped_link_stalled': (ValueType.U32, False),
+    'frames_dropped_no_memory': (ValueType.U32, False),
+    'frames_dropped_send_error': (ValueType.U32, False),
+    'frames_dropped_invalid': (ValueType.U32, False),
 }
 
 # A framing as camera_api.c puts it on the wire: crop (16, 8, 640, 480), skip (1, 2), binning (1, 1), scale (2, 4)
@@ -183,42 +199,42 @@ class SettingTableTest(CameraTestBase):
         for name, (value_type, writable) in FIRMWARE_TABLE.items():
             setting = settings[name]
             self.assertIs(getattr(self.camera, name), setting)
-            self.assertEqual(setting.path, 'camera.' + name)
+            self.assertEqual(setting.path, name)
             self.assertEqual(setting.value_type, value_type, name)
             self.assertEqual(hasattr(setting, 'set'), writable, name)
 
     def test_repr(self):
-        self.assertEqual(repr(self.camera.exposure), "CameraSetting('camera.exposure', U32)")
-        self.assertEqual(repr(self.camera.frame_rate), "ReadOnlyCameraSetting('camera.frame_rate', U16)")
+        self.assertEqual(repr(self.camera.exposure), "CameraSetting('exposure', U32)")
+        self.assertEqual(repr(self.camera.frame_rate), "ReadOnlyCameraSetting('frame_rate', U16)")
 
 
 class GetSetTest(CameraTestBase):
 
     def test_get(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.U32, 10000)
+        self.binding.get_typed.return_value = TypedValue(ValueType.U32, 10000)
         self.assertEqual(self.camera.exposure.get(timeout=2), 10000)
-        self.endpoint.get_typed.assert_called_once_with('camera.exposure', 2)
+        self.binding.get_typed.assert_called_once_with('exposure', 2)
 
     def test_get_of_unexpected_type_raises(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.U16, 10000)
+        self.binding.get_typed.return_value = TypedValue(ValueType.U16, 10000)
         with self.assertRaises(UnexpectedResponseError):
             self.camera.exposure.get()
 
     def test_set_sends_the_wire_type(self):
         self.camera.exposure.set(10000, timeout=2)
-        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, 2, stored=False)
+        self.binding.set.assert_called_once_with('exposure', 10000, ValueType.U32, 2, stored=False)
 
     def test_set_bool(self):
         self.camera.color.set(False)
-        self.endpoint.set.assert_called_once_with('camera.color', False, ValueType.BOOL, None, stored=False)
+        self.binding.set.assert_called_once_with('color', False, ValueType.BOOL, None, stored=False)
 
     def test_bool_for_an_int_setting_sends_nothing(self):
         with self.assertRaises(TypeError):
             self.camera.exposure.set(True)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
     def test_read_only_has_no_set(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.U16, 30)
+        self.binding.get_typed.return_value = TypedValue(ValueType.U16, 30)
         self.assertEqual(self.camera.frame_rate.get(), 30)
         self.assertFalse(hasattr(self.camera.frame_rate, 'set'))
 
@@ -230,14 +246,15 @@ class GetSetTest(CameraTestBase):
             self.camera.color.set(True)
 
     def test_endpoint_errors_pass_through(self):
-        self.endpoint.set.side_effect = EndpointError(ApiserviceErrorCode.BUSY, 'auto exposure is on')
+        self.binding.set.side_effect = EndpointError(ApiserviceErrorCode.COMMAND_REJECTED, 'auto exposure is on')
         with self.assertRaises(EndpointError):
             self.camera.exposure.set(10000)
+        self.assertEqual(self.binding.set.call_count, 1)
 
     def test_set_through_a_real_codec_rejects_out_of_range(self):
         # The range check is the codec's: run the setting against it
         from cflib.crazyflie.apiservice_codec import build_set
-        self.endpoint.set.side_effect = lambda path, value, value_type, timeout, stored: build_set(
+        self.binding.set.side_effect = lambda path, value, value_type, timeout, stored: build_set(
             0, path, value, value_type)
         self.camera.white_balance_red_gain.set(1023)
         with self.assertRaises(ValueError):
@@ -246,31 +263,78 @@ class GetSetTest(CameraTestBase):
             self.camera.white_balance_red_gain.set(1.5)
 
 
+class FakeClock:
+    """time.monotonic() and time.sleep() of camera.py, without waiting"""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class BusyRetryTest(CameraTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.cf.apiservice.default_timeout = 3.0
+        self.clock = FakeClock()
+        patcher = patch('cflib.crazyflie.camera.time', self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def busy(self):
+        return EndpointError(ApiserviceErrorCode.BUSY, 'video restarting')
+
+    def test_busy_is_sent_again_until_taken(self):
+        self.binding.set.side_effect = [self.busy(), self.busy(), None]
+        self.camera.color.set(False)
+        self.assertEqual(self.binding.set.call_count, 3)
+        self.binding.set.assert_called_with('color', False, ValueType.BOOL, None, stored=False)
+
+    def test_busy_at_the_default_timeout_raises(self):
+        self.binding.set.side_effect = self.busy()
+        with self.assertRaises(EndpointError) as cm:
+            self.camera.color.set(False)
+        self.assertEqual(cm.exception.code, ApiserviceErrorCode.BUSY)
+        self.assertLessEqual(self.clock.now, 3.0)
+        self.assertGreater(self.clock.now, 2.9)
+
+    def test_busy_at_the_given_timeout_raises(self):
+        self.binding.set.side_effect = self.busy()
+        with self.assertRaises(EndpointError):
+            self.camera.color.set(False, timeout=0.5)
+        self.assertLessEqual(self.clock.now, 0.5)
+        self.binding.set.assert_called_with('color', False, ValueType.BOOL, 0.5, stored=False)
+
+
 class FramingTest(CameraTestBase):
 
     def test_get_decodes(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES)
         framing = self.camera.framing.get()
         self.assertEqual(framing, FRAMING)
         self.assertEqual(framing.crop.width, 640)
 
     def test_set_encodes(self):
         self.camera.framing.set(FRAMING)
-        self.endpoint.set.assert_called_once_with('camera.framing', FRAMING_BYTES, ValueType.BYTES, None,
-                                                  stored=False)
+        self.binding.set.assert_called_once_with('framing', FRAMING_BYTES, ValueType.BYTES, None, stored=False)
 
     def test_defaults_are_one(self):
         self.assertEqual(CameraFraming(Rect(0, 0, 1280, 720)),
                          CameraFraming(Rect(0, 0, 1280, 720), Factor(1, 1), Factor(1, 1), Factor(1, 1)))
 
     def test_replace(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES)
         self.camera.framing.set(self.camera.framing.get()._replace(scale=Factor(1, 1)))
-        sent = self.endpoint.set.call_args[0][1]
+        sent = self.binding.set.call_args[0][1]
         self.assertEqual(sent[12:], bytes((1, 1)))
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES[:-1])
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, FRAMING_BYTES[:-1])
         with self.assertRaises(MalformedValueError):
             self.camera.framing.get()
 
@@ -279,26 +343,26 @@ class FramingTest(CameraTestBase):
                     CameraFraming(Rect(0, 0, 1280, 720), scale=Factor(256, 1)), (Rect(0, 0, 1, 1),)):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.camera.framing.set(bad)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
 
 class ZoneWeightsTest(CameraTestBase):
 
     def test_get_gives_four_rows_from_the_top(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, ZONE_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, ZONE_BYTES)
         self.assertEqual(self.camera.auto_exposure_zone_weights.get(), ZONES)
 
     def test_set_sends_sixteen_bytes_row_by_row(self):
         self.camera.auto_exposure_zone_weights.set(ZONES)
-        self.endpoint.set.assert_called_once_with(
-            'camera.auto_exposure_zone_weights', ZONE_BYTES, ValueType.BYTES, None, stored=False)
+        self.binding.set.assert_called_once_with(
+            'auto_exposure_zone_weights', ZONE_BYTES, ValueType.BYTES, None, stored=False)
 
     def test_lists_work_too(self):
         self.camera.auto_exposure_zone_weights.set([list(row) for row in ZONES])
-        self.assertEqual(self.endpoint.set.call_args[0][1], ZONE_BYTES)
+        self.assertEqual(self.binding.set.call_args[0][1], ZONE_BYTES)
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, ZONE_BYTES[:-1])
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, ZONE_BYTES[:-1])
         with self.assertRaises(MalformedValueError):
             self.camera.auto_exposure_zone_weights.get()
 
@@ -307,19 +371,19 @@ class ZoneWeightsTest(CameraTestBase):
                     ((1, 1, 1, 1),) * 3 + ((1, 1, 1, 256),), ((1, 1, 1, 1),) * 3 + ((1, 1, 1, 'x'),)):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.camera.auto_exposure_zone_weights.set(bad)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
 
 class SceneColorTest(CameraTestBase):
 
     def test_get_decodes(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20, 30)))
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20, 30)))
         color = self.camera.auto_white_balance_scene_color.get()
         self.assertEqual(color, Rgb(10, 20, 30))
         self.assertEqual(color.blue, 30)
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20)))
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, bytes((10, 20)))
         with self.assertRaises(MalformedValueError):
             self.camera.auto_white_balance_scene_color.get()
 
@@ -327,16 +391,15 @@ class SceneColorTest(CameraTestBase):
 class ColorMatrixTest(CameraTestBase):
 
     def test_get_decodes_signed_rows(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES)
         self.assertEqual(self.camera.color_matrix.get(), MATRIX)
 
     def test_set_encodes(self):
         self.camera.color_matrix.set([list(row) for row in MATRIX])
-        self.endpoint.set.assert_called_once_with('camera.color_matrix', MATRIX_BYTES, ValueType.BYTES, None,
-                                                  stored=False)
+        self.binding.set.assert_called_once_with('color_matrix', MATRIX_BYTES, ValueType.BYTES, None, stored=False)
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES[:-2])
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, MATRIX_BYTES[:-2])
         with self.assertRaises(MalformedValueError):
             self.camera.color_matrix.get()
 
@@ -345,7 +408,7 @@ class ColorMatrixTest(CameraTestBase):
                     ((1, 2, True),) * 3):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.camera.color_matrix.set(bad)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
 
 class GammaTest(CameraTestBase):
@@ -354,15 +417,15 @@ class GammaTest(CameraTestBase):
         self.assertEqual(len(GAMMA_INPUTS), len(GAMMA))
 
     def test_get_decodes(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA))
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA))
         self.assertEqual(self.camera.gamma.get(), GAMMA)
 
     def test_set_encodes(self):
         self.camera.gamma.set(list(GAMMA))
-        self.endpoint.set.assert_called_once_with('camera.gamma', bytes(GAMMA), ValueType.BYTES, None, stored=False)
+        self.binding.set.assert_called_once_with('gamma', bytes(GAMMA), ValueType.BYTES, None, stored=False)
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA[:-1]))
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, bytes(GAMMA[:-1]))
         with self.assertRaises(MalformedValueError):
             self.camera.gamma.get()
 
@@ -370,29 +433,28 @@ class GammaTest(CameraTestBase):
         for bad in (None, GAMMA[:-1], GAMMA + (255,), GAMMA[:-1] + (256,), GAMMA[:-1] + ('x',)):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.camera.gamma.set(bad)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
 
 class LensShadingGainsTest(CameraTestBase):
 
     def test_get_decodes_per_color(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
         gains = self.camera.lens_shading_gains.get()
         self.assertEqual(gains, LENS)
         self.assertEqual(gains.green_blue, (8, 9, 10, 11))
 
     def test_set_encodes(self):
         self.camera.lens_shading_gains.set(LENS)
-        self.endpoint.set.assert_called_once_with('camera.lens_shading_gains', LENS_BYTES, ValueType.BYTES, None,
-                                                  stored=False)
+        self.binding.set.assert_called_once_with('lens_shading_gains', LENS_BYTES, ValueType.BYTES, None, stored=False)
 
     def test_replace(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES)
         self.camera.lens_shading_gains.set(self.camera.lens_shading_gains.get()._replace(blue=(0, 0, 0, 0)))
-        self.assertEqual(self.endpoint.set.call_args[0][1], LENS_BYTES[:12] + bytes(4))
+        self.assertEqual(self.binding.set.call_args[0][1], LENS_BYTES[:12] + bytes(4))
 
     def test_wrong_length_is_malformed(self):
-        self.endpoint.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES[:-1])
+        self.binding.get_typed.return_value = TypedValue(ValueType.BYTES, LENS_BYTES[:-1])
         with self.assertRaises(MalformedValueError):
             self.camera.lens_shading_gains.get()
 
@@ -400,23 +462,23 @@ class LensShadingGainsTest(CameraTestBase):
         for bad in (None, LENS[:3], ((1, 1, 1),) * 4, ((1, 1, 1, 1),) * 3 + ((1, 1, 1, 256),)):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.camera.lens_shading_gains.set(bad)
-        self.endpoint.set.assert_not_called()
+        self.binding.set.assert_not_called()
 
 
 class ReadAllTest(CameraTestBase):
 
     def test_read_all(self):
-        bytes_values = {'camera.framing': FRAMING_BYTES, 'camera.auto_exposure_zone_weights': ZONE_BYTES,
-                        'camera.auto_white_balance_scene_color': bytes((1, 2, 3)),
-                        'camera.color_matrix': MATRIX_BYTES, 'camera.gamma': bytes(GAMMA),
-                        'camera.lens_shading_gains': LENS_BYTES}
+        bytes_values = {'framing': FRAMING_BYTES, 'auto_exposure_zone_weights': ZONE_BYTES,
+                        'auto_white_balance_scene_color': bytes((1, 2, 3)),
+                        'color_matrix': MATRIX_BYTES, 'gamma': bytes(GAMMA),
+                        'lens_shading_gains': LENS_BYTES}
 
         def get_typed(path, timeout):
-            value_type = FIRMWARE_TABLE[path[len('camera.'):]][0]
+            value_type = FIRMWARE_TABLE[path][0]
             if value_type == ValueType.BYTES:
                 return TypedValue(value_type, bytes_values[path])
             return TypedValue(value_type, True if value_type == ValueType.BOOL else 7)
-        self.endpoint.get_typed.side_effect = get_typed
+        self.binding.get_typed.side_effect = get_typed
 
         values = self.camera.read_all(timeout=1)
 
@@ -433,30 +495,36 @@ class ReadAllTest(CameraTestBase):
 
 class StoreTest(CameraTestBase):
 
+    def setUp(self):
+        super().setUp()
+        # The deck mounts the camera contract at 'camera'
+        self.endpoint.path = 'deck:bcCam'
+        self.binding.path.side_effect = lambda path: 'camera.' + path
+
     def test_plain_set_does_not_store(self):
         self.camera.exposure.set(10000)
-        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, None, stored=False)
+        self.binding.set.assert_called_once_with('exposure', 10000, ValueType.U32, None, stored=False)
 
     def test_set_stored_is_passed_on(self):
         self.camera.exposure.set(10000, 2, stored=True)
-        self.endpoint.set.assert_called_once_with('camera.exposure', 10000, ValueType.U32, 2, stored=True)
+        self.binding.set.assert_called_once_with('exposure', 10000, ValueType.U32, 2, stored=True)
 
     def test_set_stored_encodes(self):
         self.camera.framing.set(FRAMING, stored=True)
-        self.endpoint.set.assert_called_once_with('camera.framing', FRAMING_BYTES, ValueType.BYTES, None,
-                                                  stored=True)
+        self.binding.set.assert_called_once_with('framing', FRAMING_BYTES, ValueType.BYTES, None, stored=True)
 
-    def test_unstore_deletes_the_script_named_with_the_path(self):
+    def test_unstore_deletes_the_script_named_with_the_endpoint_path(self):
         self.camera.exposure.unstore(timeout=3)
-        self.cf.apiservice.storage.delete.assert_called_once_with(ENDPOINT_PATH, 'camera.exposure', 3)
+        self.cf.apiservice.storage.delete.assert_called_once_with('deck:bcCam', 'camera.exposure', 3)
 
-    def test_unstore_works_without_the_deck(self):
+    def test_unstore_needs_the_deck(self):
         self.remove_deck()
-        self.camera.exposure.unstore()
-        self.cf.apiservice.storage.delete.assert_called_once()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.exposure.unstore()
+        self.cf.apiservice.storage.delete.assert_not_called()
 
     def test_unstore_of_a_path_too_long_for_a_script_name(self):
-        setting = CameraSetting(self.camera, 'camera.' + 'x' * 34, ValueType.U8)  # 41 characters
+        setting = CameraSetting(self.camera, 'x' * 34, ValueType.U8)  # 41 characters with 'camera.'
         with self.assertRaisesRegex(ValueError, 'the limit is 40'):
             setting.unstore()
         self.cf.apiservice.storage.delete.assert_not_called()
@@ -464,7 +532,7 @@ class StoreTest(CameraTestBase):
     def test_every_path_fits_a_script_name(self):
         for name, setting in self.camera.all_settings().items():
             with self.subTest(name=name):
-                self.assertEqual(setting.path, path_script_name(setting.path))
+                self.assertEqual('camera.' + setting.path, path_script_name('camera.' + setting.path))
 
     def test_stored_gives_a_script_of_the_deck(self):
         script = self.camera.stored('fixed_exposure', timeout=1)

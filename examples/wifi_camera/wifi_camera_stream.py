@@ -83,6 +83,7 @@ SETTINGS: dict[str, Any] = {
     'color': True,                          # False for grayscale
     'mirror': False,                         # True to mirror left-right
     'flip': False,                           # True to flip top-bottom
+    'jpeg_quality': None,                   # 1 to 100, higher is a better picture and larger frames
 
     # Exposure
     'auto_exposure': None,                  # True or False

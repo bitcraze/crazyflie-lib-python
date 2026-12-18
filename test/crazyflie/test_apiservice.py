@@ -34,17 +34,22 @@ import time
 import unittest
 import zlib
 
+from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import Apiservice
 from cflib.crazyflie.apiservice import ApiserviceBusyError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import Contract
+from cflib.crazyflie.apiservice import ContractBinding
+from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import CrazyflieApiserviceError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import EndpointNotReadyError
 from cflib.crazyflie.apiservice import EndpointStatus
 from cflib.crazyflie.apiservice import FirmwareErrno
 from cflib.crazyflie.apiservice import MessageTooLargeError
+from cflib.crazyflie.apiservice import TrustedLinkRequiredError
 from cflib.crazyflie.apiservice import TypedValue
 from cflib.crazyflie.apiservice import UnexpectedResponseError
 from cflib.crazyflie.apiservice import UnknownEndpointError
@@ -53,12 +58,20 @@ from cflib.crazyflie.apiservice_codec import decode_value
 from cflib.crazyflie.apiservice_codec import encode_path
 from cflib.crazyflie.apiservice_codec import encode_value
 from cflib.crazyflie.apiservice_codec import fragment
+from cflib.crazyflie.apiservice_codec import MalformedValueError
 from cflib.crazyflie.apiservice_codec import Reassembler
+from cflib.crazyflie.platformservice import ProtocolVersion
 from cflib.crtp.crtpstack import CRTPPacket
 from cflib.crtp.crtpstack import CRTPPort
 from cflib.utils.callbacks import Caller
 
 HOLD = None
+
+
+def contract_entry(namespace, contract_id, major, minor, flags=0):
+    """The value of CMD meta.contract for one entry"""
+    return (bytes((len(namespace),)) + namespace.encode() + bytes((len(contract_id),)) + contract_id.encode()
+            + bytes((major, minor, flags)))
 
 
 def ok(request):
@@ -91,6 +104,9 @@ class FakeFirmware(threading.Thread):
         self.crc_offset = 0
         self.before_reset_answer = None
         self.values = {}
+        # Contracts by endpoint ID, (namespace, contract_id, major, minor[, flags]),
+        # served by meta.contract_count and meta.contract
+        self.contracts = {}
         self.handler = None
         # Endpoint IDs with notification forwarding on, and SET_NOTIFY behaviour
         self.notify_enabled = set()
@@ -260,6 +276,14 @@ class FakeFirmware(threading.Thread):
         path_len = request[2]
         path = request[3:3 + path_len].decode()
         key = (endpoint_id, path)
+        contracts = self.contracts.get(endpoint_id)
+        if contracts is not None and request[0] == 0x01 and path == 'meta.contract_count':
+            return [(0, value(request, encode_value(len(contracts), ValueType.U8)))]
+        if contracts is not None and request[0] == 0x03 and path == 'meta.contract':
+            index = decode_value(request[3 + path_len:]).value if len(request) > 3 + path_len else None
+            if not isinstance(index, int) or index >= len(contracts):
+                return [(0, error(request, ApiserviceErrorCode.INVALID_VALUE, b'index out of range'))]
+            return [(0, value(request, encode_value(contract_entry(*contracts[index]))))]
         if request[0] == 0x01:
             if key not in self.values:
                 return [(0, error(request, ApiserviceErrorCode.UNKNOWN_PATH, b'no such path'))]
@@ -273,7 +297,7 @@ class FakeFirmware(threading.Thread):
 class StubCrazyflie:
     """The parts of Crazyflie that cf.apiservice uses"""
 
-    def __init__(self, firmware, protocol_version=14):
+    def __init__(self, firmware, protocol_version=ProtocolVersion(13, 1)):
         self.firmware = firmware
         self.link = object()
         self.disconnected = Caller()
@@ -283,6 +307,9 @@ class StubCrazyflie:
         self.apiservice = Apiservice(self)
 
     def get_protocol_version(self):
+        return self.protocol_version.major
+
+    def get_protocol_version_info(self):
         return self.protocol_version
 
     def add_port_callback(self, port, cb):
@@ -388,9 +415,19 @@ class InitTest(ApiserviceTestBase):
         with self.assertRaises(UnknownEndpointError):
             self.sut.endpoint('deck:nope')
 
-    def test_protocol_13_gives_empty_catalog(self):
+    def test_protocol_13_1_finds_endpoints(self):
         # Fixture
-        self.cf.protocol_version = 13
+        self.cf.protocol_version = ProtocolVersion(13, 1)
+
+        # Test
+        endpoints = self.sut.endpoints()
+
+        # Assert
+        self.assertEqual(2, len(endpoints))
+
+    def test_protocol_13_0_gives_empty_catalog(self):
+        # Fixture
+        self.cf.protocol_version = ProtocolVersion(13, 0)
 
         # Test
         endpoints = self.sut.endpoints()
@@ -609,6 +646,25 @@ class ErrorMappingTest(ApiserviceTestBase):
             self.cam().get('no.such.path')
         self.assertEqual(ApiserviceErrorCode.UNKNOWN_PATH, cm.exception.code)
         self.assertEqual('no such path', cm.exception.detail)
+
+    def test_access_denied_is_a_trusted_link_required_error(self):
+        # Chosen by the code, whatever the detail
+        for detail in (b'trusted link required', b'', b'anything'):
+            with self.subTest(detail=detail):
+                self.fw.handler = lambda endpoint_id, request: [
+                    (0, error(request, ApiserviceErrorCode.ACCESS_DENIED, detail))]
+                with self.assertRaises(TrustedLinkRequiredError) as cm:
+                    self.cam().set('wifi.ssid', b'lab')
+                self.assertIsInstance(cm.exception, EndpointError)
+                self.assertEqual(ApiserviceErrorCode.ACCESS_DENIED, cm.exception.code)
+                self.assertEqual(detail.decode(), cm.exception.detail)
+                self.assertIn('USB', str(cm.exception))
+
+    def test_access_denied_of_a_secret_set_is_a_trusted_link_required_error(self):
+        self.fw.handler = lambda endpoint_id, request: [
+            (0, error(request, ApiserviceErrorCode.ACCESS_DENIED, b'trusted link required'))]
+        with self.assertRaises(TrustedLinkRequiredError):
+            self.cam()._set('wifi.password', 'secret', None, None, secret=True)
 
     def test_unknown_apiservice_error_code_stays_int(self):
         self.fw.handler = lambda endpoint_id, request: [(0, error(request, 0x42))]
@@ -1250,9 +1306,9 @@ class NotifyTest(ApiserviceTestBase):
         self.assertEqual([('a', 1), ('a', 3)], [args for args, _ in received])
         self.assertEqual([(2,)], [args for args, _ in lost])
 
-    def test_protocol_13_ignores_notifications(self):
+    def test_protocol_13_0_ignores_notifications(self):
         # Fixture
-        self.cf.protocol_version = 13
+        self.cf.protocol_version = ProtocolVersion(13, 0)
         self.assertEqual([], self.sut.endpoints())
 
         # Test
@@ -1263,6 +1319,246 @@ class NotifyTest(ApiserviceTestBase):
         # Assert
         self.assertTrue(self.fw.is_alive())
         self.assertEqual([], self.fw.uplink)
+
+
+class ContractTest(ApiserviceTestBase):
+
+    PATHS = ['cf:stm32', 'deck:bcCam', 'deck:other']
+
+    def setUp(self):
+        super().setUp()
+        self.fw.contracts[0] = []
+        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2, 0x01), ('stream', 'bitcraze.mjpeg', 0, 1)]
+        self.fw.contracts[2] = [('radio', 'bitcraze.radio', 1, 0)]
+        self.fw.values[(1, 'wifi.ssid')] = encode_value('lab')
+
+    def contract_requests(self, endpoint_id):
+        """(kind, path, argument) of the contract reads sent to an endpoint"""
+        found = []
+        for request_endpoint, request in self.fw.requests:
+            path = request[3:3 + request[2]].decode()
+            if request_endpoint == endpoint_id and path.startswith('meta.contract'):
+                rest = request[3 + request[2]:]
+                found.append((request[0], path, decode_value(rest).value if rest else None))
+        return found
+
+    def test_contracts_are_read_by_index(self):
+        # Test
+        actual = self.cam().contracts()
+
+        # Assert
+        self.assertEqual([Contract('wifi', 'bitcraze.wifi', 1, 2, 0x01),
+                          Contract('stream', 'bitcraze.mjpeg', 0, 1, 0)], actual)
+        self.assertTrue(actual[0].trusted_write)
+        self.assertFalse(actual[1].trusted_write)
+        self.assertEqual([(0x01, 'meta.contract_count', None), (0x03, 'meta.contract', 0),
+                          (0x03, 'meta.contract', 1)], self.contract_requests(1))
+
+    def test_unknown_flag_bits_are_kept(self):
+        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2, 0xfe)]
+        contract = self.cam().contracts()[0]
+        self.assertEqual(0xfe, contract.flags)
+        self.assertFalse(contract.trusted_write)
+
+    def test_contracts_are_read_once_per_connection(self):
+        # Fixture
+        self.sut.contract('bitcraze.wifi@1.0')
+        self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
+
+        # Test
+        cached = self.sut.contract('bitcraze.wifi@1.0')
+        self.cam().refresh_contracts()
+        refreshed = self.sut.contract('bitcraze.wifi@1.0')
+
+        # Assert
+        self.assertEqual('wifi', cached.namespace)
+        self.assertEqual('net', refreshed.namespace)
+        self.assertEqual(2, self.contract_requests(1).count((0x01, 'meta.contract_count', None)))
+
+    def test_refresh_contracts_of_every_endpoint(self):
+        # Fixture
+        self.sut.contracts()
+        self.fw.contracts[2] = [('wlan', 'bitcraze.wifi', 1, 4)]
+
+        # Test
+        self.sut.refresh_contracts()
+
+        # Assert
+        with self.assertRaises(AmbiguousContractError):
+            self.sut.contract('bitcraze.wifi@1.0')
+
+    def test_contracts_are_read_again_after_a_reconnect(self):
+        # Fixture
+        self.sut.contract('bitcraze.wifi@1.0')
+        self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
+
+        # Test
+        self.sut._disconnected()
+        wifi = self.sut.contract('bitcraze.wifi@1.0')
+
+        # Assert
+        self.assertEqual('net', wifi.namespace)
+
+    def test_a_failed_read_is_not_kept(self):
+        # Fixture
+        self.fw.ready[1] = False
+        with self.assertRaises(EndpointNotReadyError):
+            self.cam().contracts()
+        self.fw.ready[1] = True
+
+        # Test
+        actual = self.cam().contracts()
+
+        # Assert
+        self.assertEqual(2, len(actual))
+
+    def test_count_of_another_type(self):
+        self.fw.contracts.pop(1)
+        self.fw.values[(1, 'meta.contract_count')] = encode_value(b'\x01')
+        with self.assertRaises(UnexpectedResponseError):
+            self.cam().contracts()
+
+    def test_malformed_entry(self):
+        self.fw.contracts[1] = [('wi.fi', 'bitcraze.wifi', 1, 2)]
+        with self.assertRaises(MalformedValueError):
+            self.cam().contracts()
+
+    def test_namespace_declared_twice(self):
+        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2), ('wifi', 'bitcraze.net', 1, 0)]
+        with self.assertRaisesRegex(UnexpectedResponseError, 'twice'):
+            self.cam().contracts()
+
+    def test_contract_get_set_cmd_use_the_namespace(self):
+        # Fixture
+        wifi = self.sut.contract('bitcraze.wifi@1.0')
+
+        # Test
+        ssid = wifi.get('ssid')
+        wifi.set('ssid', 'home')
+        wifi.cmd('connect')
+        result = wifi.get_typed('ssid')
+
+        # Assert
+        self.assertIsInstance(wifi, ContractBinding)
+        self.assertEqual('deck:bcCam', wifi.endpoint.path)
+        self.assertEqual('wifi', wifi.namespace)
+        self.assertEqual('bitcraze.wifi', wifi.contract_id)
+        self.assertEqual((1, 2), wifi.version)
+        self.assertTrue(wifi.trusted_write)
+        self.assertEqual('wifi.ssid', wifi.path('ssid'))
+        self.assertEqual('lab', ssid)
+        self.assertEqual(TypedValue(ValueType.STRING, 'home'), result)
+        cmds = [request for endpoint_id, request in self.fw.requests
+                if request[0] == 0x03 and not request[3:].startswith(b'meta.')]
+        self.assertEqual([b'\x03' + cmds[0][1:2] + encode_path('wifi.connect')], cmds)
+
+    def test_minor_too_low_is_not_found(self):
+        # Test
+        # Assert
+        with self.assertRaises(ContractNotFoundError) as ctx:
+            self.sut.contract('bitcraze.wifi@1.3')
+        self.assertEqual([], ctx.exception.skipped)
+
+    def test_major_0_needs_the_exact_minor(self):
+        self.assertEqual('stream', self.sut.contract('bitcraze.mjpeg@0.1').namespace)
+        with self.assertRaises(ContractNotFoundError):
+            self.sut.contract('bitcraze.mjpeg@0.0')
+
+    def test_unreadable_endpoints_are_skipped_and_listed(self):
+        # Fixture
+        self.fw.ready[2] = False
+        del self.fw.contracts[0]
+
+        # Test
+        with self.assertLogs('cflib.crazyflie.apiservice', 'WARNING'):
+            wifi = self.sut.contract('bitcraze.wifi@1.0')
+        with self.assertRaises(ContractNotFoundError) as ctx, self.assertLogs('cflib.crazyflie.apiservice'):
+            self.sut.contract('bitcraze.radio@1.0')
+
+        # Assert
+        self.assertEqual('deck:bcCam', wifi.endpoint.path)
+        skipped = {endpoint.path: type(error) for endpoint, error in ctx.exception.skipped}
+        self.assertEqual({'cf:stm32': EndpointError, 'deck:other': EndpointNotReadyError}, skipped)
+        self.assertIn('deck:other', str(ctx.exception))
+
+    def test_ambiguous(self):
+        # Fixture
+        self.fw.contracts[2] = [('wlan', 'bitcraze.wifi', 1, 4)]
+
+        # Test
+        with self.assertRaises(AmbiguousContractError) as ctx:
+            self.sut.contract('bitcraze.wifi@1.0')
+        found = self.sut.find_contracts('bitcraze.wifi@1.0')
+        on_cam = self.cam().contract('bitcraze.wifi@1.0')
+
+        # Assert
+        self.assertEqual([('deck:bcCam', 'wifi'), ('deck:other', 'wlan')],
+                         [(b.endpoint.path, b.namespace) for b in ctx.exception.matches])
+        self.assertEqual([('deck:bcCam', 'wifi'), ('deck:other', 'wlan')],
+                         [(b.endpoint.path, b.namespace) for b in found])
+        self.assertEqual('wifi', on_cam.namespace)
+
+    def test_contracts_lists_every_contract(self):
+        # Test
+        actual = self.sut.contracts()
+
+        # Assert
+        self.assertEqual([('deck:bcCam', 'wifi'), ('deck:bcCam', 'stream'), ('deck:other', 'radio')],
+                         [(b.endpoint.path, b.namespace) for b in actual])
+
+    def test_endpoint_contract_not_found(self):
+        with self.assertRaises(ContractNotFoundError):
+            self.cam().contract('bitcraze.radio@1.0')
+
+    def test_invalid_spec_sends_nothing(self):
+        # Fixture
+        self.sut.endpoints()
+        sent = len(self.fw.uplink)
+
+        # Test
+        with self.assertRaises(ValueError):
+            self.sut.contract('bitcraze.wifi')
+
+        # Assert
+        self.assertEqual(sent, len(self.fw.uplink))
+
+    def test_empty_relative_path_raises(self):
+        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        with self.assertRaises(ValueError):
+            wifi.get('')
+
+    def test_disconnect_during_search_raises(self):
+        # Fixture
+        self.sut.endpoints()
+
+        def handler(endpoint_id, request):
+            threading.Thread(target=self.sut._disconnected).start()
+            return HOLD
+        self.fw.handler = handler
+
+        # Test
+        # Assert
+        with self.assertRaises(ApiserviceDisconnectedError):
+            self.sut.contract('bitcraze.wifi@1.0')
+
+    def test_namespace_notifications(self):
+        # Fixture
+        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        received = []
+        wifi.notified.add_callback(lambda path, value_: received.append((path, value_)))
+        wifi.set_notify(True)
+
+        # Test
+        self.fw.notify(1, notify_body('wifi.state', 2, ValueType.U8))
+        self.fw.notify(1, notify_body('stream.fps', 2, ValueType.U8))
+        self.fw.notify(1, notify_body('wifi', 3, ValueType.U8))
+        self.fw.notify(2, notify_body('wifi.state', 4, ValueType.U8))
+        self.fw.flush()
+
+        # Assert
+        self.assertEqual([('state', 2)], received)
+        self.assertIs(wifi.notified, self.sut.contract('bitcraze.wifi@1.0').notified)
+        self.assertIs(wifi.notify_lost, self.cam().notify_lost)
 
 
 if __name__ == '__main__':

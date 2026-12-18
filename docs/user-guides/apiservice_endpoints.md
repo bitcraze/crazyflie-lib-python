@@ -6,15 +6,17 @@ page_id: apiservice_endpoints
 Some devices on a Crazyflie, such as the WiFi Camera Deck, have settings and commands of their own. They serve them
 through the API Service protocol (`bitcraze.api`), and the Crazyflie makes them available on CRTP port 10, the
 API Service bridge. Each such device is an *API Service endpoint*, named by a path such as `deck:bcCam`. Inside an endpoint,
-values are named by paths too, such as `stream.mjpeg_quality`.
+values are named by paths too, such as `camera.jpeg_quality`.
 
 In the library the endpoints are reached through `cf.apiservice`. The API Service bridge needs a Crazyflie firmware with
-CRTP protocol version 14 or later. With an older firmware the list of endpoints is empty.
+CRTP protocol version 13.1 or later. With an older firmware the list of endpoints is empty.
 
 An example is in [examples/apiservice/apiservice_endpoints.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_endpoints.py).
 It prints the endpoints and reads or writes a path on one of them.
 [examples/apiservice/apiservice_notify.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_notify.py)
 prints the changes an endpoint reports, see [Change notifications](#change-notifications).
+[examples/apiservice/apiservice_contracts.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_contracts.py)
+lists the contracts the endpoints serve and reads a path through one, see [Contracts](#contracts).
 [examples/apiservice/stored_camera_settings.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/stored_camera_settings.py)
 stores WiFi Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
 [examples/apiservice/wifi_connect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_connect.py)
@@ -38,9 +40,9 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
         print(ep.id, ep.path, ep.is_ready())
 
     cam = apiservice.endpoint('deck:bcCam')
-    quality = cam.get_typed('stream.mjpeg_quality')   # TypedValue(type, value)
+    quality = cam.get_typed('camera.jpeg_quality')   # TypedValue(type, value)
     print(quality.value)
-    cam.set('stream.mjpeg_quality', 80, quality.type)   # ints need their wire type
+    cam.set('camera.jpeg_quality', 80, quality.type)   # ints need their wire type
 ```
 
 Reading the type first with `get_typed()` lets a script set an integer path without hard-coding its width.
@@ -55,6 +57,10 @@ The calls block and raise an exception on failure, with a timeout on every call.
 |--------|-------------|
 | `endpoints(timeout=None)` | The list of `ApiserviceEndpoint` of this connection. |
 | `endpoint(path, timeout=None)` | The endpoint with this path, for example `'deck:bcCam'`. Raises `UnknownEndpointError`. |
+| `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'bitcraze.wifi@0.1'`. See [Contracts](#contracts). |
+| `find_contracts(contract, timeout=None)` | Every `ContractBinding` that serves a contract, on every endpoint. |
+| `contracts(timeout=None)` | A `ContractBinding` for every contract of every endpoint. `ApiserviceEndpoint.contracts()` returns `Contract` objects instead. |
+| `refresh_contracts()` | Forget the contracts read on this connection, so that the next search reads them again. |
 | `info(timeout=None)` | `BridgeInfo(count, catalog_crc, max_in_flight, max_message)`, or `None` when the Crazyflie has no API Service bridge. |
 | `default_timeout` | Timeout of every call that does not give one, in seconds. 3 s by default. |
 | `storage` | The API storage of the Crazyflie, see [Stored settings](#stored-settings-api-storage). |
@@ -79,6 +85,9 @@ does not use API Service endpoints pays nothing. It is kept until the connection
 | `notified` | `Caller` of the change notifications, see [Change notifications](#change-notifications). |
 | `notify_lost` | `Caller` of the lost notification reports. |
 | `set_notify(enabled, timeout=None)` | Turn the forwarding of this endpoint's notifications on or off. |
+| `contracts(timeout=None)` | The `Contract(namespace, contract_id, major, minor, flags)` list of the endpoint, read once per connection. A `Contract` only describes the contract, unlike the `ContractBinding` objects of `cf.apiservice.contracts()`. |
+| `contract(contract, timeout=None)`, `find_contracts(contract, timeout=None)` | As on `cf.apiservice`, on this endpoint only. |
+| `refresh_contracts()` | Forget the contracts of this endpoint read on this connection. |
 
 `timeout=None` means `cf.apiservice.default_timeout`. A request answers in tens of milliseconds, so a timeout almost
 always means that the link was lost. A timeout cancels nothing on the Crazyflie.
@@ -101,7 +110,7 @@ def on_response(error, response):
     else:
         print('Response bytes:', response.hex())
 
-cam.submit(build_get(0, 'stream.mjpeg_quality'), on_response)
+cam.submit(build_get(0, 'camera.jpeg_quality'), on_response)
 ```
 
 The callback runs once, on the incoming-packet thread, with either an error or the whole response. `submit()` has
@@ -110,8 +119,8 @@ before anything is sent, such as a message too large, are raised by `submit()` i
 
 ## Change notifications
 
-An endpoint can report when one of its values changes, for example when setting one WiFi Camera Deck setting changes
-another one. The Crazyflie forwards these notifications once the client asks for them:
+An endpoint can report when one of its values changes, for example when the WiFi Camera Deck joins or leaves its WiFi
+network (`wifi.state`). The Crazyflie forwards these notifications once the client asks for them:
 
 ```python
 cam = scf.cf.apiservice.endpoint('deck:bcCam')
@@ -136,6 +145,48 @@ cam.set_notify(True)
   event above. An exception in a callback is logged and does not stop the other callbacks.
 * A notification that breaks the encoding rules is logged as a warning and skipped.
 
+## Contracts
+
+The paths of an endpoint are grouped in namespaces, such as `wifi` or `stream`. A namespace can implement a
+*contract*: a versioned definition, such as `bitcraze.wifi` 0.1, that says which paths it has and what they
+mean. Each endpoint lists its contracts in its `meta` namespace. A script that asks for a contract, rather than
+for an endpoint and a namespace, works with any device that implements it:
+
+```python
+wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+print(wifi.get('state'))           # reads wifi.state on the endpoint that serves the contract
+wifi.set('ssid', b'lab')
+wifi.cmd('connect')
+```
+
+* A contract is written `id@major.minor`, or `id@major` for minor 0. An endpoint serves it with a contract that
+  has the same ID and the same major, and a minor at least the one asked for: `bitcraze.wifi@1.0` is served by 1.0 and
+  1.2, not by 2.0. A major 0 is a contract still in development, and serves only its exact minor.
+* `contract()` returns a `ContractBinding`. Its `get()`, `get_typed()`, `set()` and `cmd()` are those of the endpoint,
+  with paths relative to the namespace. `endpoint`, `namespace`, `contract_id` and `version` say where the contract
+  was found and which version the endpoint implements, and `path('ssid')` gives the full path, `'wifi.ssid'`.
+* `contract()` raises `ContractNotFoundError` when no endpoint serves the contract, and `AmbiguousContractError`
+  when several do: its `.matches` lists them, and `endpoint.contract()` searches one endpoint only.
+* Endpoints whose contracts cannot be read, for example a deck that is not ready yet, are skipped with a
+  warning in the log. `ContractNotFoundError.skipped` lists them with their error.
+* The contracts of an endpoint are read the first time they are needed on a connection
+  (`meta.contract_count`, then `meta.contract` for each index), and kept until the connection ends. A
+  failed read is not kept. When a deck may have restarted with another firmware, `refresh_contracts()` makes the next
+  search read them again. Like an endpoint, a binding belongs to the connection it was found on.
+* `binding.notified` is a `Caller` of the notifications of the namespace only, with paths relative to it.
+  `binding.set_notify()` turns forwarding on or off for the whole endpoint.
+
+### Trusted-write contracts
+
+Some contracts, such as `bitcraze.wifi` and `bitcraze.network`, are *trusted-write*: `Contract.trusted_write` and
+`ContractBinding.trusted_write` are `True`. The Crazyflie then serves their `set()` and `cmd()` requests only when they
+come over USB. Over the radio it refuses them with `TrustedLinkRequiredError` (the error code `ACCESS_DENIED`), and the
+request never reaches the device. Reading with `get()` works over any link. This keeps, for example, the WiFi
+credentials of a deck from being changed by anyone in radio range.
+
+API storage follows the same rule: a script with a step under a trusted-write contract can only be written over USB.
+Deleting a script and running the stored scripts work over any link.
+
 ## Stored settings (API storage)
 
 A deck forgets its settings when it powers down. *API storage* keeps them in the Crazyflie instead: a *script* of
@@ -143,8 +194,8 @@ A deck forgets its settings when it powers down. *API storage* keeps them in the
 scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
-of a connection checks that `cf:stm32` serves `bitcraze.storage` with major version 0 (any minor version), under
-the namespace `storage`, and raises `StoreVersionError` otherwise: a newer major version needs a newer cflib.
+of a connection checks that `cf:stm32` serves `bitcraze.storage` 0.1 or 0.2 (the versions in `STORE_VERSIONS`), under
+the namespace `storage`, and raises `StoreVersionError` otherwise: another version needs a newer cflib.
 
 ### Recording a script
 
@@ -343,6 +394,9 @@ replaces the script only at its last request, so a timeout or a dropped link bef
 The answer of a run has room for a limited number of results. When `run_all()` runs more scripts than fit, it
 reads the missing results with extra requests, so the `RunResults` it returns always has every stored script.
 
+A script with a step under a trusted-write contract, such as a stored WiFi setting, can only be written over USB, see
+[Trusted-write contracts](#trusted-write-contracts). Over the radio the write raises `TrustedLinkRequiredError`.
+
 Errors of the store itself come as `EndpointError`. Some of its `COMMAND_REJECTED` refusals of a write have their
 own subclass of `EndpointError`, with the same `code` and `detail`:
 
@@ -434,30 +488,42 @@ with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `scan(timeout=15)` | `list[AccessPoint]` | Scan and return the access points found, strongest first. |
+| `scan(timeout=15)` | `list[AccessPoint]` | Scan and return the access points found, strongest first. The deck only scans while it is disconnected. |
 | `set_credentials(ssid, password)` | `None` | Store the network to join on the deck. `ssid` is `bytes`, or a `str` that is encoded as UTF-8, 1 to 32 bytes. `password` is 8 to 63 characters, or empty for an open network. |
-| `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. |
+| `connect(timeout=30)` | `IPv4Address` | Join the network and wait until the deck has an IP address. The deck joins as a station and gets its address with DHCP, its default modes. |
 | `disconnect()` | `None` | Leave the network. |
-| `state()` | `WifiState` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `GOT_IP` or `FAILED`. |
-| `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns`, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
+| `state()` | `WifiState` | State of the WiFi link: `DISCONNECTED`, `CONNECTING`, `CONNECTED` or `FAILED`. Whether the deck has an address is not part of it. |
+| `fail_reason()` | `WifiFailReason` | Why the link last failed, `NONE` if it has not: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED`, `AP_START_FAILED`, `OTHER`, or `LOST` for a network that was lost after the deck had joined it. |
+| `ip_info()` | `IpInfo` | `ip`, `netmask`, `gateway` and `dns` in use, each an `ipaddress.IPv4Address`, `0.0.0.0` without one. |
 
 `AccessPoint` holds `ssid` (`bytes`, empty for a hidden network, since an SSID is not guaranteed to be UTF-8), `rssi`
-in dBm, `channel`, `auth` (a `WifiAuth`) and `bssid` (6 `bytes`).
+in dBm, `channel`, `auth` (a `WifiAuth`), `bssid` (6 `bytes`), and `channel_width` (20 or 40) and `center_freq`, both in
+MHz. The access point uses `center_freq` ± `channel_width` / 2. Both are 0 if the deck does not know
+or report them. Those of the network the deck is on are `channel_width` and `center_freq` of `WIFI_CONTRACT`.
+
+The deck reports a lost network within seconds: `state()` is then `FAILED` and `fail_reason()` is `LOST`. It tries to
+join the network again, and `fail_reason()` becomes `AP_NOT_FOUND` when it does not find it. On a weak link this can
+also happen for a moment while the network is still there. `connect()` waits through it until its timeout.
 
 The deck keeps the credentials in RAM only, so they are set again after the deck is powered on. It never returns the
-password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`. When `connect()`
-fails, or times out, it therefore stops the deck with `disconnect()` before it raises.
+password. After `connect()` the deck keeps rejoining the network if it is lost, until `disconnect()`, also when
+`connect()` raises `WifiConnectError`. When `connect()` times out, it stops the deck with `disconnect()` before it
+raises.
 
-`cf.wifi` finds the deck in the endpoint catalog the first time it is used on a connection. It uses the endpoints listed
-in `cflib.crazyflie.wifi.WIFI_ENDPOINTS`, currently only `deck:bcCam`.
+`cf.wifi` finds the deck the first time it is used on a connection: the one endpoint that serves the contract
+`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The address of the deck
+comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@0.1`) on the same endpoint. Both contracts are
+trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
+`TrustedLinkRequiredError` over the radio. `state()`, `fail_reason()` and `ip_info()`
+work over any link.
 
 The errors, in `cflib.crazyflie.wifi`:
 
 | Exception | When |
 |-----------|------|
-| `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `NO_IP_ADDRESS` or `OTHER`. |
+| `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `AP_START_FAILED` or `OTHER`. |
 | `WifiScanError` | The deck reported a failed scan. |
-| `WifiNotAvailableError` | No WiFi endpoint, or more than one, in the catalog. |
+| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`, or that endpoint does not serve `bitcraze.network@0.1`. |
 | `TimeoutError` | The scan or the join did not finish in time. |
 
 They derive from `WifiError`, except `TimeoutError`. The errors of `cf.apiservice` are raised as they are, for example
@@ -476,6 +542,9 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `UnknownEndpointError` | The path or ID is not in the catalog. |
 | `EndpointNotReadyError` | The endpoint is not ready. |
 | `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `READ_ONLY`. |
+| `TrustedLinkRequiredError` | The Crazyflie refused a `set()` or `cmd()` under a trusted-write contract because it came over the radio: send it over USB. The request was never applied. An `EndpointError` with the code `ACCESS_DENIED`. See [Trusted-write contracts](#trusted-write-contracts). |
+| `ContractNotFoundError` | No endpoint serves the contract. `.skipped` lists `(endpoint, error)` for the endpoints that could not be read. |
+| `AmbiguousContractError` | Several endpoints or namespaces serve the contract. `.matches` lists their `ContractBinding`s. |
 | `ApiserviceTimeoutError` | No answer within the timeout. The request was sent: it may or may not have been applied. Also a `TimeoutError`. |
 | `ApiserviceBusyError` | The Crazyflie stayed busy until the timeout. The request was never applied and is safe to send again. API storage raises it too when another client's write session is still open at the timeout. |
 | `ApiserviceDisconnectedError` | Not connected, or the connection ended during the call. |

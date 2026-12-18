@@ -27,12 +27,13 @@ Used for sending control setpoints to the Crazyflie
 """
 import logging
 import warnings
+from collections import namedtuple
 
 from cflib.crtp.crtpstack import CRTPPacket
 from cflib.crtp.crtpstack import CRTPPort
 
 __author__ = 'Bitcraze AB'
-__all__ = ['PlatformService']
+__all__ = ['PlatformService', 'ProtocolVersion']
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,11 @@ VERSION_GET_FIRMWARE = 1
 
 LINKSERVICE_SOURCE = 1
 
+ProtocolVersion = namedtuple('ProtocolVersion', ['major', 'minor'])
+ProtocolVersion.__doc__ = """
+CRTP protocol version as major and minor, comparable as a tuple, for example `>= (13, 1)`
+"""
+
 
 class PlatformService():
     """
@@ -66,6 +72,7 @@ class PlatformService():
         self._cf.add_port_callback(CRTPPort.LINKCTRL, self._crt_service_callback)
 
         self._protocolVersion = -1
+        self._protocolVersionMinor = 0
         self._callback = None
 
     def fetch_platform_informations(self, callback):
@@ -75,6 +82,7 @@ class PlatformService():
         """
 
         self._protocolVersion = -1
+        self._protocolVersionMinor = 0
         self._callback = callback
 
         self._request_protocol_version()
@@ -138,9 +146,18 @@ class PlatformService():
 
     def get_protocol_version(self):
         """
-        Return version of the CRTP protocol
+        Return the major version of the CRTP protocol
         """
         return self._protocolVersion
+
+    def get_protocol_version_info(self):
+        """
+        Return the version of the CRTP protocol as a ProtocolVersion(major, minor)
+
+        The minor version is 0 for firmware that does not report it. Without
+        protocol versioning the version is (-1, 0).
+        """
+        return ProtocolVersion(self._protocolVersion, self._protocolVersionMinor)
 
     def _request_protocol_version(self):
         # Sending a sink request to detect if the connected Crazyflie
@@ -164,6 +181,7 @@ class PlatformService():
                 self._cf.send_packet(pk)
             else:
                 self._protocolVersion = -1
+                self._protocolVersionMinor = 0
                 logger.info('Protocol version (crt): {}'.format(self.get_protocol_version()))
                 self._callback()
 
@@ -173,5 +191,6 @@ class PlatformService():
 
             if pk.data[0] == VERSION_GET_PROTOCOL:
                 self._protocolVersion = pk.data[1]
-                logger.info('Protocol version (platform): {}'.format(self.get_protocol_version()))
+                self._protocolVersionMinor = pk.data[2] if len(pk.data) > 2 else 0
+                logger.info('Protocol version (platform): {}.{}'.format(*self.get_protocol_version_info()))
                 self._callback()

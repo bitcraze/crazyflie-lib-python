@@ -259,8 +259,9 @@ class Wifi:
         """Store the network to join on the deck.
 
         ssid is bytes, or a str that is encoded as UTF-8, 1 to 32 bytes.
-        password is 8 to 63 characters, or empty for an open network. The
-        deck keeps them in RAM only, and never returns the password.
+        password is 8 to 63 printable ASCII characters (0x20 to 0x7e), or
+        empty for an open network. The deck keeps them in RAM only, and never
+        returns the password.
         """
         if isinstance(ssid, str):
             ssid = ssid.encode('utf-8')

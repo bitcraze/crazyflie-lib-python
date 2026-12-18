@@ -248,6 +248,14 @@ class ResponseTest(unittest.TestCase):
         self.assertIsInstance(actual.error_code, ApiserviceErrorCode)
         self.assertEqual('nope', actual.detail)
 
+    def test_error_codes_are_the_names_of_the_protocol(self):
+        expected = {
+            'MALFORMED_MESSAGE': 0x01, 'UNKNOWN_OPERATION': 0x02, 'UNKNOWN_PATH': 0x03,
+            'UNSUPPORTED_VALUE_TYPE': 0x04, 'INVALID_VALUE': 0x05, 'OPERATION_NOT_SUPPORTED': 0x06,
+            'COMMAND_REJECTED': 0x07, 'BUSY': 0x08, 'INTERNAL_ERROR': 0x09, 'ACCESS_DENIED': 0x0a,
+        }
+        self.assertEqual(expected, {code.name: code.value for code in ApiserviceErrorCode})
+
     def test_error_with_unknown_code_keeps_int(self):
         actual = parse_response(b'\x82\x03\x42\x00')
         self.assertEqual(0x42, actual.error_code)

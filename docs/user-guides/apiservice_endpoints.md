@@ -541,7 +541,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 |-----------|------|
 | `UnknownEndpointError` | The path or ID is not in the catalog. |
 | `EndpointNotReadyError` | The endpoint is not ready. |
-| `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `READ_ONLY`. |
+| `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `OPERATION_NOT_SUPPORTED`. |
 | `TrustedLinkRequiredError` | The Crazyflie refused a `set()` or `cmd()` under a trusted-write contract because it came over the radio: send it over USB. The request was never applied. An `EndpointError` with the code `ACCESS_DENIED`. See [Trusted-write contracts](#trusted-write-contracts). |
 | `ContractNotFoundError` | No endpoint serves the contract. `.skipped` lists `(endpoint, error)` for the endpoints that could not be read. |
 | `AmbiguousContractError` | Several endpoints or namespaces serve the contract. `.matches` lists their `ContractBinding`s. |

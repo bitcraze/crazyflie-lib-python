@@ -77,7 +77,7 @@ __all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSett
            'CAMERA_CONTRACT']
 
 # The contract this module speaks
-CAMERA_CONTRACT = 'bcCam.camera@0.3'
+CAMERA_CONTRACT = 'bcCam.camera@1.0'
 
 _INT_TYPES = frozenset((ValueType.U8, ValueType.I8, ValueType.U16, ValueType.I16, ValueType.U32,
                         ValueType.I32, ValueType.U64, ValueType.I64))

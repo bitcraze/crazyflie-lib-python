@@ -63,7 +63,7 @@ class CameraTestBase(unittest.TestCase):
 class LookupTest(CameraTestBase):
 
     def test_contract(self):
-        self.assertEqual(CAMERA_CONTRACT, 'bcCam.camera@0.3')
+        self.assertEqual(CAMERA_CONTRACT, 'bcCam.camera@1.0')
 
     def test_binding_is_looked_up_on_each_call(self):
         self.assertIs(self.camera.binding(), self.binding)

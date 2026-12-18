@@ -30,6 +30,12 @@ import threading
 import time
 import unittest
 import zlib
+from test.crazyflie.test_apiservice import ApiserviceTestBase
+from test.crazyflie.test_apiservice import error
+from test.crazyflie.test_apiservice import HOLD
+from test.crazyflie.test_apiservice import ok
+from test.crazyflie.test_apiservice import value
+from test.crazyflie.test_apiservice import wait_until
 from unittest import mock
 
 from cflib.crazyflie.apiservice import ApiserviceBusyError
@@ -38,6 +44,7 @@ from cflib.crazyflie.apiservice import ApiserviceEndpoint
 from cflib.crazyflie.apiservice import ApiserviceError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
 from cflib.crazyflie.apiservice import ApiserviceTimeoutError
+from cflib.crazyflie.apiservice import ContractBinding
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import EndpointNotReadyError
 from cflib.crazyflie.apiservice import FirmwareErrno
@@ -47,6 +54,9 @@ from cflib.crazyflie.apiservice import UnknownEndpointError
 from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import _decode_path
 from cflib.crazyflie.apiservice_codec import build_cmd
+from cflib.crazyflie.apiservice_codec import build_set
+from cflib.crazyflie.apiservice_codec import Contract
+from cflib.crazyflie.apiservice_codec import ContractSpec
 from cflib.crazyflie.apiservice_codec import ContractTarget
 from cflib.crazyflie.apiservice_codec import decode_script_id
 from cflib.crazyflie.apiservice_codec import decode_steps
@@ -77,12 +87,6 @@ from cflib.crazyflie.apiservice_storage import StoreVersionError
 from cflib.crazyflie.apiservice_storage import TargetOfflineError
 from cflib.crazyflie.apiservice_storage import WriteInterruptedError
 from cflib.crazyflie.apiservice_storage import WriteSessionLostError
-from test.crazyflie.test_apiservice import ApiserviceTestBase
-from test.crazyflie.test_apiservice import error
-from test.crazyflie.test_apiservice import HOLD
-from test.crazyflie.test_apiservice import ok
-from test.crazyflie.test_apiservice import value
-from test.crazyflie.test_apiservice import wait_until
 
 STORE_ID = 0
 CAM_ID = 1
@@ -94,6 +98,7 @@ STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001'
 
 CONTRACTS_0_1 = [('storage', 'bitcraze.storage', 0, 1)]
 CONTRACTS_0_2 = [('storage', 'bitcraze.storage', 0, 2)]
+CONTRACTS_0_3 = [('storage', 'bitcraze.storage', 0, 3)]
 
 
 def contract_entry(namespace, contract_id, major, minor, flags=0):
@@ -676,10 +681,10 @@ class StoredScriptTest(StorageTestBase):
 
     def test_names(self):
         cam = self.cam()
-        for name in ('', 'a', 'my_settings', 'camera.exposure', 'x' * 31):
+        for name in ('', 'a', 'my_settings', 'camera.exposure', 'x' * 40):
             with self.subTest(name=name):
                 self.assertEqual(name, stored(cam, name).name)
-        for name in ('My', 'a-b', 'x' * 32, 'é', 'a:b'):
+        for name in ('My', 'a-b', 'x' * 41, 'é', 'a:b'):
             with self.subTest(name=name):
                 with self.assertRaises(ValueError):
                     stored(cam, name)
@@ -754,21 +759,21 @@ class StoredScriptTest(StorageTestBase):
     def test_long_name_leaves_less_room_in_the_bridge_message(self):
         # Fixture: a step of 7 + 193 = 200 bytes fits max_script, and the
         # storage.write request is 18 + script ID + 200 bytes: 231 with the
-        # default script ID (13 bytes), 262 with a 31-byte name (44 bytes)
+        # default script ID (13 bytes), 271 with a 40-byte name (53 bytes)
         self.store.max_script = 255
         self.assertEqual(256, self.fw.max_message)
-        long_name = 'x' * 31
+        long_name = 'x' * 40
 
         # Test
         stored(self.cam()).set('a', 'x' * 193)
         with self.assertRaisesRegex(MessageTooLargeError,
-                                    r'storage.write request 262 bytes, at most 256; the script ID \(target and '
-                                    r'name\) takes 44 of them, so a shorter name'):
+                                    r'storage.write request 271 bytes, at most 256; the script ID \(target and '
+                                    r'name\) takes 53 of them, so a shorter name'):
             stored(self.cam(), long_name).set('a', 'x' * 193)
 
         # Assert: what fits max_message with the long name is recorded
         script = stored(self.cam(), long_name)
-        script.set('a', 'x' * 187)  # 18 + 44 + 7 + 187 = 256
+        script.set('a', 'x' * 178)  # 18 + 53 + 7 + 178 = 256
         script.commit()
         self.assertEqual(1, len(self.writes()))
         self.assertIn(('deck:bcCam', long_name), self.store.scripts)
@@ -1246,7 +1251,7 @@ class StorageTest(StorageTestBase):
     def test_target_types(self):
         for target in (None, 3, b'deck:bcCam'):
             with self.subTest(target=target):
-                with self.assertRaisesRegex(TypeError, 'contract targets'):
+                with self.assertRaisesRegex(TypeError, 'script target must be'):
                     self.sut.storage.read(target)
         # Names of existing scripts are not held to the rules for new ones, but
         # they must still be encodable.
@@ -1398,12 +1403,13 @@ class SingleSettingTest(StorageTestBase):
         return [r for e, r in self.fw.requests if e == CAM_ID]
 
     def test_path_script_name_is_the_path(self):
-        for path in ('camera.exposure', 'camera.auto_exposure', 'wifi.ssid', 'a', 'x' * 31):
+        for path in ('camera.exposure', 'camera.auto_exposure', 'wifi.ssid', 'a', 'x' * 40):
             with self.subTest(path=path):
                 self.assertEqual(path, path_script_name(path))
 
     def test_path_outside_the_name_rules(self):
-        cases = [('x' * 32, 'is 32 bytes, at most 31'), ('Camera.exposure', 'can only hold a-z, 0-9, _ and .'),
+        cases = [('x' * 41, 'the path is 41 characters, the limit is 40'),
+                 ('Camera.exposure', "the path can only hold a-z, 0-9, '_' and '.'"),
                  ('a b', 'can only hold'), ('a:b', 'can only hold'), ('', ''), ('a\tb', ''), ('déck', '')]
         for path, rule in cases:
             with self.subTest(path=path):
@@ -1411,12 +1417,14 @@ class SingleSettingTest(StorageTestBase):
                     path_script_name(path)
 
     def test_path_too_long_is_refused_before_the_live_set(self):
-        path = 'camera.' + 'x' * 25  # 32 bytes
+        path = 'camera.' + 'x' * 34  # 41 bytes
 
         # Test
-        with self.assertRaisesRegex(ValueError, 'stored=True.*named with the path.*at most 31.*stored\\(\\)'):
+        with self.assertRaisesRegex(ValueError, 'Cannot store .* with stored=True: the path is 41 characters, '
+                                                'the limit is 40. Store it in a named script with stored\\(\\) '
+                                                'instead.'):
             self.cam().set(path, 400, ValueType.U16, stored=True)
-        with self.assertRaisesRegex(ValueError, 'at most 31'):
+        with self.assertRaisesRegex(ValueError, 'the limit is 40'):
             self.cam().unstore(path)
 
         # Assert: nothing applied, nothing stored
@@ -1709,7 +1717,7 @@ class StoreVersionTest(StorageTestBase):
         self.assertEqual((0, 1), self.sut.storage.version)
 
     def test_each_spoken_version_is_accepted(self):
-        for minor in (1, 2):
+        for minor in (1, 2, 3):
             with self.subTest(minor=minor):
                 self.store.contracts = self._contracts(
                     ('meta', 'bitcraze.meta', 3, 0), ('storage', 'bitcraze.storage', 0, minor, 0x80))
@@ -1720,8 +1728,8 @@ class StoreVersionTest(StorageTestBase):
 
     def test_unknown_minor_of_major_0_is_refused(self):
         # A major 0 contract matches only its exact minor
-        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 0, 3))
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.3.*speaks 0.2 and 0.1'):
+        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 0, 4))
+        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.4.*speaks 0.3 and 0.2 and 0.1'):
             self.sut.storage.scripts()
 
     def test_other_major_is_refused(self):
@@ -1729,7 +1737,7 @@ class StoreVersionTest(StorageTestBase):
         self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 1, 0))
 
         # Test
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*speaks 0.2 and 0.1') as cm:
+        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*speaks 0.3 and 0.2 and 0.1') as cm:
             self.sut.storage.scripts()
 
         # Assert: refused before any storage request
@@ -1792,14 +1800,26 @@ class ReconnectTest(StorageTestBase):
 
 
 class ContractTargetTest(StorageTestBase):
-    """Scripts with contract targets, which this library cannot write yet, are listed and reported"""
+    """Scripts with contract targets (bitcraze.storage 0.3)"""
 
     WIFI = ContractTarget('bitcraze.wifi', 1, 0)
+    CAMERA = ContractTarget('bcCam.camera', 1, 0)
 
     def setUp(self):
         super().setUp()
+        self.store.contracts = CONTRACTS_0_3
         self.store.scripts[('deck:bcCam', '')] = STEP_EXPOSURE
         self.store.scripts[(self.WIFI, '')] = STEP_EXPOSURE
+        # The deck serves bcCam.camera 1.2 at 'camera'
+        self.store.is_online = lambda target: target in ('deck:bcCam', self.CAMERA)
+
+    def camera_binding(self):
+        """The binding of bcCam.camera@1.0 on the deck, as cf.camera.binding() finds it"""
+        return ContractBinding(self.cam(), Contract('camera', 'bcCam.camera', 1, 2), ContractSpec('bcCam.camera', 1, 0))
+
+    @staticmethod
+    def step(path, value):
+        return encode_step(build_set(0, path, value, ValueType.U16))
 
     def test_scripts_lists_them(self):
         # Test
@@ -1835,12 +1855,73 @@ class ContractTargetTest(StorageTestBase):
         # Assert
         self.assertEqual([self.WIFI], [script.target for script in results.scripts])
         self.assertTrue(results.ok)
-        with self.assertRaises(ValueError):
-            self.sut.storage.results(self.WIFI, 'Bad')
 
-    def test_they_cannot_be_targets_of_calls(self):
-        with self.assertRaisesRegex(TypeError, 'contract targets'):
-            self.sut.storage.read(self.WIFI)
+    def test_a_binding_targets_the_version_it_was_found_with(self):
+        # Test
+        script = stored(self.camera_binding())
+
+        # Assert: 1.0 as asked for, not 1.2 as the deck serves it
+        self.assertEqual(self.CAMERA, script.target)
+
+    def test_a_binding_without_a_spec_targets_the_served_version(self):
+        binding = ContractBinding(self.cam(), Contract('camera', 'bcCam.camera', 1, 2))
+        self.assertEqual(ContractTarget('bcCam.camera', 1, 2), stored(binding).target)
+
+    def test_commit_stores_the_relative_paths(self):
+        # Test
+        with stored(self.camera_binding()) as script:
+            script.set('exposure', 400, ValueType.U16)
+
+        # Assert
+        self.assertEqual(self.step('exposure', 400), self.store.scripts[(self.CAMERA, '')])
+        request = self.store_requests(MessageKind.CMD, 'storage.write')[0]
+        self.assertEqual(b'\x01\x0cbcCam.camera\x01\x00\x00' + self.step('exposure', 400),
+                         decode_value(request[3 + len('storage.write'):]).value)
+
+    def test_read_run_and_delete_by_contract_target(self):
+        # Fixture
+        with stored(self.camera_binding(), 'night') as script:
+            script.set('exposure', 400, ValueType.U16)
+
+        # Test and assert
+        self.assertEqual(['exposure'], [step.path for step in self.sut.storage.read(self.CAMERA, 'night')])
+        self.assertTrue(self.sut.storage.run(self.CAMERA, 'night').ok)
+        self.assertTrue(self.sut.storage.results(self.camera_binding(), 'night').ok)
+        self.sut.storage.delete(self.camera_binding(), 'night')
+        self.assertNotIn((self.CAMERA, 'night'), self.store.scripts)
+
+    def test_step_size_counts_the_namespace(self):
+        # Fixture: SET x u16 is 8 bytes, 15 with 'camera.' before the path
+        self.fw.limits[1] = (14, 256)
+
+        # Test and assert
+        with self.assertRaisesRegex(MessageTooLargeError, '15 bytes when sent, deck:bcCam takes at most 14'):
+            stored(self.camera_binding()).set('x', 1, ValueType.U16)
+        # The same step for the endpoint itself fits
+        stored(self.cam()).set('x', 1, ValueType.U16)
+
+    def test_an_older_store_cannot_write_them(self):
+        # Fixture
+        self.store.contracts = CONTRACTS_0_2
+        script = stored(self.camera_binding())
+        script.set('exposure', 400, ValueType.U16)
+
+        # Test and assert
+        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.2, which cannot store a script for '
+                                                       'contract bcCam.camera@1.0'):
+            script.commit()
+        self.assertNotIn((self.CAMERA, ''), self.store.scripts)
+
+    def test_offline_contract_is_reported(self):
+        # Fixture: no endpoint serves the contract
+        self.store.is_online = lambda target: False
+        script = stored(self.camera_binding())
+        script.set('exposure', 400, ValueType.U16)
+
+        # Test and assert
+        with self.assertRaises(TargetOfflineError) as cm:
+            script.commit()
+        self.assertIn('contract bcCam.camera@1.0', str(cm.exception))
 
 
 class NoStoreTest(StorageTestBase):

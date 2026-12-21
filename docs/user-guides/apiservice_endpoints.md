@@ -264,10 +264,11 @@ limits depend on the version of `storage` that the firmware serves (`cf.apiservi
 by the first storage call of a connection):
 
 * **0.2 and later**: `max_script` is 1024 bytes of steps by default, and a script has at most `max_steps` steps
-  (40 by default). The full WiFi Camera Deck settings, 20 steps and about 630 bytes, fit. A script that fits one
-  `storage.write` request (below) is written with it. A larger one is written in a *write session* of several
-  requests: a begin, chunks of whole steps, and a commit. The old script stays stored, and is still the one run
-  when the deck comes up, until the last request of the session replaces it. Each chunk must fit the bridge's
+  (40 by default). The full WiFi Camera Deck settings, 35 steps and 927 bytes as `cf.camera.store_settings()`
+  stores them, fit. A script that fits one `storage.write` request (below) is written with it. A larger one is
+  written in a *write session* of several requests: a begin, chunks of whole steps, and a commit. The old script
+  stays stored, and is still the one run when the deck comes up, until the last request of the session replaces
+  it. Each chunk must fit the bridge's
   `max_message` (256 bytes by default) and what `cf:stm32` takes, so one step can be at most 229 bytes. A script
   is read back the same way, in pages of whole steps. This is all done by `commit()` and `read()`: the calls are
   the same as for a small script. **A write that fails keeps the old script**, whatever its size. The store has one

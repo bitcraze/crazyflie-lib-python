@@ -409,10 +409,12 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
         """
         wire_value = self._wire_value(value)
         binding = self._camera.binding(timeout)
+        # Only a store passes stored, so that a plain set is the same call as before
+        store = {'stored': True} if stored else {}
         start = time.monotonic()
         while True:
             try:
-                binding.set(self.path, wire_value, self.value_type, timeout, stored=stored)
+                binding.set(self.path, wire_value, self.value_type, timeout, **store)
                 return
             except EndpointError as e:
                 if e.code != ApiserviceErrorCode.BUSY:
@@ -887,6 +889,10 @@ class Camera:
         stored before, in the order of writable_settings() and without the
         manual values whose auto mode is on (AUTO_CONTROLLED). The Crazyflie
         needs storage 0.3 (StoreVersionError otherwise).
+
+        The new script holds only values: settings stored before and missing
+        from values are no longer stored. Storing a file that holds only some
+        settings therefore stores only those.
 
         Other scripts that set camera settings are then deleted, so that the
         settings are kept in one place, or reported: see StoredSettings.

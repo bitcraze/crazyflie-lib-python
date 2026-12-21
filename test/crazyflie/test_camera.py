@@ -235,6 +235,10 @@ class GetSetTest(CameraTestBase):
         self.camera.color.set(False)
         self.binding.set.assert_called_once_with('color', False, ValueType.BOOL, None)
 
+    def test_set_stored_is_passed_on(self):
+        self.camera.exposure.set(10000, timeout=2, stored=True)
+        self.binding.set.assert_called_once_with('exposure', 10000, ValueType.U32, 2, stored=True)
+
     def test_bool_for_an_int_setting_sends_nothing(self):
         with self.assertRaises(TypeError):
             self.camera.exposure.set(True)

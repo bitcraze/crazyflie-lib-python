@@ -321,7 +321,9 @@ cam.unstore('camera.exposure')                                  # stop setting i
   (and `unstore()` deletes): don't give other scripts the name of a path.
 * Each stored setting is its own script, so a value that the endpoint refuses at start-up only fails that path;
   the other settings are still applied. These scripts run after the default script, in alphabetical order with the
-  other named scripts: among single settings, in the order of their paths. Settings that depend on each other
+  other named scripts: among single settings, in the order of their paths. They run after the scripts for the
+  contracts the endpoint serves too, so a value stored for the endpoint wins over one stored for its contract, such as
+  `cf.camera.store_settings()` stores. Settings that depend on each other
   belong in one `stored()` script instead (see above).
 * They are ordinary scripts: `storage.scripts()` lists them under their paths, and
   `storage.read(cam, 'camera.exposure')` gives their one step.
@@ -466,6 +468,12 @@ it at before each path: here `camera.auto_exposure` and `camera.exposure` on the
 targets the version the binding was found with (`ContractBinding.spec`, `bcCam.camera@1.0` for `cf.camera`). An
 endpoint serves it when it has the same major and at least that minor, so a deck with `bcCam.camera` 1.2 runs it
 too. The namespace counts toward each step's size against the endpoint's `max_request`, as it is sent with it.
+
+When an endpoint comes up, the Crazyflie runs the scripts for the contracts it serves before the scripts for its
+path: the broadest scope first, so that a script for one deck can change what a script for its contract set, as a
+narrower CSS rule wins over a broader one. Scripts for every endpoint come first, then scripts for one endpoint, both
+by contract, then version, then name, and then the scripts of the endpoint path. `scripts()` lists them in that
+order.
 
 A script for a contract is for **one endpoint** by default: it runs only while a single ready endpoint serves the
 contract. This suits settings that must not go to two decks at once, such as the WiFi of a camera deck. While

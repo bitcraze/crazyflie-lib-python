@@ -235,10 +235,6 @@ class GetSetTest(CameraTestBase):
         self.camera.color.set(False)
         self.binding.set.assert_called_once_with('color', False, ValueType.BOOL, None)
 
-    def test_set_stored_is_passed_on(self):
-        self.camera.exposure.set(10000, timeout=2, stored=True)
-        self.binding.set.assert_called_once_with('exposure', 10000, ValueType.U32, 2, stored=True)
-
     def test_bool_for_an_int_setting_sends_nothing(self):
         with self.assertRaises(TypeError):
             self.camera.exposure.set(True)
@@ -648,77 +644,129 @@ class ImportSettingsTest(CameraTestBase):
             self.camera.import_settings(settings_file({'color': True}))
 
 
-class StoreSettingsTest(CameraTestBase):
+class StorageTestBase(CameraTestBase):
+    """A WiFi Camera Deck serving bcCam.camera 1.2 at camera, found as 1.0, and a store with scripts"""
 
     OURS = ContractTarget('bcCam.camera', 1, 0)
 
     def setUp(self):
         super().setUp()
         self.binding.spec = ContractSpec('bcCam.camera', 1, 0)
+        self.binding.contract = Contract('camera', 'bcCam.camera', 1, 2, 0)
         self.binding.namespace = 'camera'
         self.endpoint.path = 'deck:bcCam'
         self.storage = self.cf.apiservice.storage
         self.script = self.storage.stored.return_value
         self.storage.scripts.return_value = []
+        self.steps = {}
+        self.storage.read.side_effect = lambda target, name, timeout: [
+            Mock(path=path) for path in self.steps[(target, name)]]
+        self.deck_values = full_values(self.camera)
+        self.camera._read_writable = Mock(side_effect=lambda timeout: dict(self.deck_values))
 
-    def test_stores_every_value_in_the_contract_script(self):
-        values = full_values(self.camera)
+    def stored_script(self, target, name, paths):
+        self.steps[(target, name)] = paths
+        return ScriptInfo(target, name, 0, 10)
 
-        self.camera.store_settings(values, timeout=2)
+
+class StoreSettingsTest(StorageTestBase):
+
+    def test_stores_every_value_the_deck_has_in_the_contract_script(self):
+        result = self.camera.store_settings(timeout=2)
 
         self.storage.stored.assert_called_once_with(self.binding)
         sent = [call.args[0] for call in self.script.set.call_args_list]
-        self.assertEqual(list(values), sent)
+        self.assertEqual(list(self.deck_values), sent)
         self.assertIn(unittest.mock.call('framing', FRAMING_BYTES, ValueType.BYTES), self.script.set.call_args_list)
         self.script.commit.assert_called_once_with(2)
+        self.assertEqual(self.deck_values, result.values)
+        self.assertEqual({}, result.overridden)
 
     def test_manual_values_of_an_auto_mode_that_is_on_are_left_out(self):
-        self.camera.store_settings(full_values(self.camera, auto_exposure=True))
+        self.deck_values = full_values(self.camera, auto_exposure=True)
+        result = self.camera.store_settings()
         sent = [call.args[0] for call in self.script.set.call_args_list]
         self.assertNotIn('exposure', sent)
+        self.assertNotIn('exposure', result.values)
         self.assertIn('white_balance_red_gain', sent)
 
-    def test_other_camera_scripts_are_removed_or_reported(self):
-        def info(target, name):
-            return ScriptInfo(target, name, 0, 10)
-        ours = info(self.OURS, '')
-        other_part = info(self.OURS, '1')
-        other_version = info(ContractTarget('bcCam.camera', 1, 1), '')
-        single_setting = info('deck:bcCam', 'camera.exposure')
-        mixed = info('deck:bcCam', 'mixed')
-        wifi = info('deck:bcCam', 'wifi')
-        wifi_contract = info(ContractTarget('wifi', 0, 1), '')
-        other_deck = info('deck:other', '')
-        self.storage.scripts.return_value = [single_setting, mixed, wifi, other_deck, ours, other_part,
-                                             other_version, wifi_contract]
-        steps = {'camera.exposure': ['camera.exposure'], 'mixed': ['camera.color', 'wifi.ssid'],
-                 'wifi': ['wifi.ssid', 'wifi.connect']}
-        self.storage.read.side_effect = lambda target, name, timeout: [Mock(path=path) for path in steps[name]]
+    def test_deletes_nothing_and_reports_what_overrides_the_stored_settings(self):
+        single_setting = self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure'])
+        mixed = self.stored_script('deck:bcCam', 'mixed', ['camera.color', 'wifi.ssid'])
+        wifi = self.stored_script('deck:bcCam', 'wifi', ['wifi.ssid'])
+        other_deck = self.stored_script('deck:other', '', ['camera.color'])
+        every = self.stored_script(self.OURS._replace(every=True), '', ['exposure'])
+        named = self.stored_script(self.OURS, 'night', ['exposure', 'restart'])
+        newer = self.stored_script(ContractTarget('bcCam.camera', 1, 1), '', ['color'])
+        not_served = self.stored_script(ContractTarget('bcCam.camera', 1, 3), '', ['color'])
+        other_contract = self.stored_script(ContractTarget('wifi', 0, 1), '', ['ssid'])
+        self.storage.scripts.return_value = [every, ScriptInfo(self.OURS, '', 0, 10), named, newer, not_served,
+                                             other_contract, single_setting, mixed, wifi, other_deck]
 
-        result = self.camera.store_settings({'color': True})
+        result = self.camera.store_settings()
 
-        self.assertEqual([single_setting, other_part, other_version], result.removed)
-        self.assertEqual([mixed], result.overlapping)
-        self.assertEqual([unittest.mock.call(script.target, script.name, None) for script in result.removed],
-                         self.storage.delete.call_args_list)
+        self.storage.delete.assert_not_called()
+        self.assertEqual({'exposure': [named, single_setting], 'restart': [named], 'color': [newer, mixed]},
+                         result.overridden)
 
-    def test_a_failed_commit_removes_nothing(self):
-        self.storage.scripts.return_value = [ScriptInfo(self.OURS, '1', 0, 10)]
+    def test_a_failed_commit_raises(self):
         self.script.commit.side_effect = EndpointError(ApiserviceErrorCode.COMMAND_REJECTED, 'storage full')
         with self.assertRaises(EndpointError):
-            self.camera.store_settings({'color': True})
-        self.storage.delete.assert_not_called()
+            self.camera.store_settings()
+        self.storage.scripts.assert_not_called()
 
-    def test_unstore_deletes_every_camera_contract_script(self):
-        camera_scripts = [ScriptInfo(self.OURS, '', 0, 10), ScriptInfo(self.OURS, '1', 0, 10)]
-        self.storage.scripts.return_value = camera_scripts + [
-            ScriptInfo('deck:bcCam', 'camera.exposure', 0, 10), ScriptInfo(ContractTarget('wifi', 0, 1), '',
-                                                                           0, 10)]
+    def test_without_the_deck(self):
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.store_settings()
+        self.storage.stored.assert_not_called()
+
+
+class UnstoreSettingsTest(StorageTestBase):
+
+    def scripts(self):
+        return {
+            'ours': self.stored_script(self.OURS, '', ['color']),
+            'ours_older_cflib': self.stored_script(ContractTarget('bcCam.camera', 0, 9), '', ['color']),
+            'named': self.stored_script(self.OURS, 'night', ['exposure']),
+            'every': self.stored_script(self.OURS._replace(every=True), '', ['exposure']),
+            'single_setting': self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure']),
+            'mixed': self.stored_script('deck:bcCam', 'mixed', ['camera.color', 'wifi.ssid']),
+            'wifi': self.stored_script('deck:bcCam', 'wifi', ['wifi.ssid']),
+            'other_deck': self.stored_script('deck:other', '', ['camera.color']),
+            'wifi_contract': self.stored_script(ContractTarget('wifi', 0, 1), '', ['ssid']),
+        }
+
+    def deleted(self):
+        return [ScriptInfo(call.args[0], call.args[1], 0, 10) for call in self.storage.delete.call_args_list]
+
+    def test_unstore_deletes_only_the_stored_settings(self):
+        scripts = self.scripts()
+        self.storage.scripts.return_value = list(scripts.values())
         self.remove_deck()
 
-        self.assertEqual(camera_scripts, self.camera.unstore_settings())
-        self.assertEqual([unittest.mock.call(self.OURS, '', None), unittest.mock.call(self.OURS, '1', None)],
-                         self.storage.delete.call_args_list)
+        removed = self.camera.unstore_settings()
+
+        self.assertEqual([scripts['ours'], scripts['ours_older_cflib']], removed)
+        self.assertEqual(removed, self.deleted())
+
+    def test_unstore_all_deletes_every_camera_only_script(self):
+        scripts = self.scripts()
+        self.storage.scripts.return_value = list(scripts.values())
+
+        result = self.camera.unstore_all_settings()
+
+        self.assertEqual([scripts[name] for name in ('ours', 'ours_older_cflib', 'named', 'every',
+                                                     'single_setting')], result.removed)
+        self.assertEqual(result.removed, self.deleted())
+        self.assertEqual([scripts['mixed']], result.kept)
+
+    def test_unstore_all_needs_the_deck(self):
+        self.storage.scripts.return_value = list(self.scripts().values())
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.unstore_all_settings()
+        self.storage.delete.assert_not_called()
 
 
 if __name__ == '__main__':

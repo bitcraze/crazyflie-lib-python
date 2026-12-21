@@ -30,13 +30,15 @@ Export, import and store the WiFi Camera Deck settings, as the Crazyflie client 
     python3 camera_settings_file.py store settings.yaml
     python3 camera_settings_file.py show
     python3 camera_settings_file.py unstore
+    python3 camera_settings_file.py unstore-all
 
 export writes the settings the deck has now to a YAML file. import sets the
 settings of a file on the deck, without storing them: they last until the
-deck restarts. store keeps settings in the Crazyflie, which sets them each
-time the deck comes up: the ones the deck has now, or those of a file. show
-lists the scripts stored in the Crazyflie, and unstore deletes the stored
-camera settings.
+deck restarts. store keeps the settings the deck has now in the Crazyflie,
+which sets them each time the deck comes up; with a file, it imports the file
+first. show lists the scripts stored in the Crazyflie. unstore deletes the
+settings that store stored, and unstore-all every stored script that sets only
+camera settings, such as values stored for this deck only.
 
 A file names the version of the camera contract it was written for, and is
 only imported to a deck with a matching version. Storing needs a Crazyflie
@@ -69,24 +71,12 @@ def import_settings(camera, file_name):
 
 
 def store_settings(camera, file_name):
-    if file_name is None:
-        values = None
-        print('Storing the settings the deck has now...')
-    else:
-        with open(file_name) as file:
-            values = camera.read_settings_file(file)
-        print('Storing the settings of {}...'.format(file_name))
-
-    result = camera.store_settings(values)
-
-    for script in result.removed:
-        print('Removed {}, which set camera settings too'.format(script))
-    for script in result.overlapping:
-        print('Kept {}: it sets camera settings and others. Its camera settings are replaced by the stored '
-              'ones when the deck comes up.'.format(script))
-    print('Stored. The Crazyflie sets them each time the deck comes up.')
     if file_name is not None:
-        print('They apply at the next start of the deck; import the file to use them now.')
+        import_settings(camera, file_name)
+    result = camera.store_settings()
+    print('Stored {} settings. The Crazyflie sets them each time the deck comes up.'.format(len(result.values)))
+    for name, scripts in result.overridden.items():
+        print('{} is set again after them by {}'.format(name, ', '.join(str(script) for script in scripts)))
 
 
 def show_scripts(storage):
@@ -105,6 +95,16 @@ def unstore_settings(camera):
         print('No stored camera settings')
 
 
+def unstore_all_settings(camera):
+    result = camera.unstore_all_settings()
+    for script in result.removed:
+        print('Removed {}'.format(script))
+    for script in result.kept:
+        print('Kept {}: it sets camera settings and others'.format(script))
+    if not result.removed:
+        print('No script with only camera settings')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Export, import and store the WiFi Camera Deck settings.')
     parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
@@ -113,10 +113,11 @@ def main():
     commands.add_parser('export', help='write the settings of the deck to a file').add_argument('file')
     commands.add_parser('import', help='set the settings of a file on the deck, without storing them'
                         ).add_argument('file')
-    commands.add_parser('store', help='store the settings of the deck, or of a file, in the Crazyflie'
+    commands.add_parser('store', help='store the settings of the deck in the Crazyflie, after importing a file'
                         ).add_argument('file', nargs='?')
     commands.add_parser('show', help='list the scripts stored in the Crazyflie')
-    commands.add_parser('unstore', help='delete the camera settings stored in the Crazyflie')
+    commands.add_parser('unstore', help='delete the camera settings that store stored')
+    commands.add_parser('unstore-all', help='delete every stored script that sets only camera settings')
     args = parser.parse_args()
 
     cflib.crtp.init_drivers()
@@ -133,6 +134,8 @@ def main():
                 show_scripts(scf.cf.apiservice.storage)
             elif args.command == 'unstore':
                 unstore_settings(camera)
+            elif args.command == 'unstore-all':
+                unstore_all_settings(camera)
         except CameraSettingsFileError as e:
             print('Bad settings file: {}'.format(e))
 

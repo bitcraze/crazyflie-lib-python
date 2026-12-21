@@ -47,10 +47,17 @@ Deck restarts the video, it answers some settings with BUSY: set() sends the
 value again until the deck takes it, so it can block for longer then.
 
 Settings can be stored in the Crazyflie, which sets them again each time the
-WiFi Camera Deck comes up: store_settings() stores every setting in one
-script for CAMERA_CONTRACT, and unstore_settings() deletes it. Scripts of
-your own can be stored with cflib.crazyflie.apiservice_storage, for example
-stored(cf.camera.binding(), 'my_script').
+WiFi Camera Deck comes up:
+
+    cam.exposure.set(10000)
+    cam.store_settings()        # store the value of every setting the deck has now
+    cam.unstore_settings()      # delete them again
+
+store_settings() stores them for CAMERA_CONTRACT, so they apply to whichever
+WiFi Camera Deck is attached. Values stored for the deck's endpoint, with
+ApiserviceEndpoint.set(..., stored=True) or cflib.crazyflie.apiservice_storage,
+run after them and win: store_settings() reports them, and
+unstore_all_settings() deletes every stored camera setting, theirs included.
 
 export_settings() and import_settings() write and read the settings as a YAML
 file. A file holds the version of CAMERA_CONTRACT it was written for, and is
@@ -88,7 +95,6 @@ from .apiservice_codec import ContractSpec
 from .apiservice_codec import ContractTarget
 from .apiservice_codec import MalformedValueError
 from .apiservice_codec import parse_contract_spec
-from .apiservice_storage import path_script_name
 from .apiservice_storage import ScriptInfo
 
 if TYPE_CHECKING:
@@ -96,13 +102,12 @@ if TYPE_CHECKING:
     from .apiservice import ApiserviceEndpoint
     from .apiservice import ContractBinding
     from .apiservice_storage import Storage
-    from .apiservice_storage import StoredScript
 
 __author__ = 'Bitcraze AB'
 __all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSetting', 'CameraFraming',
            'Rect', 'Factor', 'ZoneWeights', 'Rgb', 'ColorMatrix', 'Gamma', 'GAMMA_INPUTS', 'LensShadingGains',
            'CAMERA_CONTRACT', 'AUTO_CONTROLLED', 'CameraSettingsFileError', 'StoredSettings',
-           'SETTINGS_FILE_TYPE']
+           'UnstoredSettings', 'SETTINGS_FILE_TYPE']
 
 # The contract this module speaks
 CAMERA_CONTRACT = 'bcCam.camera@1.0'
@@ -150,16 +155,30 @@ class CameraSettingsFileError(ValueError):
 
 
 class StoredSettings(NamedTuple):
-    """What store_settings() did besides storing the settings.
+    """What store_settings() stored, and what changes it when the WiFi Camera Deck comes up.
 
-    removed lists the scripts it deleted because they set camera settings
-    too: other scripts for the camera contract, and scripts of the WiFi Camera
-    Deck endpoint with only camera settings. overlapping lists the scripts of
-    the endpoint that set camera settings along with others, which it kept:
-    they run before the stored settings, which win.
+    values are the stored values, by setting name. overridden lists, by
+    setting name, the other stored scripts that set the setting after the
+    stored settings when this deck comes up, and so win: values stored for
+    the deck's endpoint, and named scripts for CAMERA_CONTRACT. Empty when
+    the stored settings are what the deck gets. A name in overridden that is
+    not a setting is a path of the contract that such a script sets, such
+    as a command.
+    """
+    values: dict[str, Any]
+    overridden: dict[str, list[ScriptInfo]]
+
+
+class UnstoredSettings(NamedTuple):
+    """What unstore_all_settings() deleted, and what it kept.
+
+    removed lists the deleted scripts. kept lists the scripts of the WiFi
+    Camera Deck endpoint that set camera settings along with other values,
+    such as WiFi settings: they are not changed, so they still set their
+    camera settings when the deck comes up.
     """
     removed: list[ScriptInfo]
-    overlapping: list[ScriptInfo]
+    kept: list[ScriptInfo]
 
 
 class Rect(NamedTuple):
@@ -391,30 +410,21 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
         super().__init__(camera, path, value_type, decode)
         self._encode = encode
 
-    def set(self, value: T, timeout: float | None = None, *, stored: bool = False) -> None:
+    def set(self, value: T, timeout: float | None = None) -> None:
         """Write the value to the WiFi Camera Deck.
 
         Raises TypeError or ValueError, with nothing sent, when the value
         does not fit the setting. When the WiFi Camera Deck answers BUSY, the
         value is sent again until the timeout has passed since the first
-        try, and then EndpointError (BUSY) is raised.
-
-        With stored=True the value is also stored in the Crazyflie, which sets
-        it again each time the WiFi Camera Deck comes up. It is stored as a
-        one-step script named after the endpoint path, such as
-        'camera.exposure', see ApiserviceEndpoint.set() for the details and
-        errors. A path longer than a script name (40 characters) raises
-        ValueError before anything is sent: record such a setting with
-        record() in a script from Camera.stored() instead.
+        try, and then EndpointError (BUSY) is raised. The value lasts until
+        the deck restarts: Camera.store_settings() stores it.
         """
         wire_value = self._wire_value(value)
         binding = self._camera.binding(timeout)
-        # Only a store passes stored, so that a plain set is the same call as before
-        store = {'stored': True} if stored else {}
         start = time.monotonic()
         while True:
             try:
-                binding.set(self.path, wire_value, self.value_type, timeout, **store)
+                binding.set(self.path, wire_value, self.value_type, timeout)
                 return
             except EndpointError as e:
                 if e.code != ApiserviceErrorCode.BUSY:
@@ -423,15 +433,6 @@ class CameraSetting(ReadOnlyCameraSetting[T]):
                 if time.monotonic() - start + _BUSY_RETRY_INTERVAL >= limit:
                     raise
             time.sleep(_BUSY_RETRY_INTERVAL)
-
-    def unstore(self, timeout: float | None = None) -> None:
-        """Delete the value stored by set(..., stored=True). Not an error when nothing is stored."""
-        binding = self._camera.binding(timeout)
-        self._camera._storage().delete(binding.endpoint.path, path_script_name(binding.path(self.path)), timeout)
-
-    def record(self, script: StoredScript, value: T) -> None:
-        """Add a SET of the value to a stored script, see Camera.stored()"""
-        script.set(self._camera.binding().path(self.path), self._wire_value(value), self.value_type)
 
     def _wire_value(self, value: T) -> Any:
         if self.value_type in _INT_TYPES and isinstance(value, bool):
@@ -701,25 +702,11 @@ class Camera:
     def endpoint(self, timeout: float | None = None) -> ApiserviceEndpoint:
         """The API Service endpoint of the WiFi Camera Deck. Raises CameraNotFoundError.
 
-        For calls outside cf.camera, such as storing settings with
-        cflib.crazyflie.apiservice_storage. Valid for the current connection only.
+        For calls outside cf.camera, such as storing a value for this deck
+        only with ApiserviceEndpoint.set(..., stored=True). Valid for the
+        current connection only.
         """
         return self.binding(timeout).endpoint
-
-    def stored(self, name: str = '', timeout: float | None = None) -> StoredScript:
-        """A script of WiFi Camera Deck settings to store in the Crazyflie.
-
-        The Crazyflie runs it each time the WiFi Camera Deck comes up. Add
-        settings with CameraSetting.record(), in the order they must run:
-
-            with cam.stored('fixed_exposure') as script:
-                cam.auto_exposure.record(script, False)
-                cam.exposure.record(script, 10000)
-
-        The script is written at the end of the with block, or by
-        script.commit(). See apiservice_storage.stored() for the rules.
-        """
-        return self._storage().stored(self.endpoint(timeout), name)
 
     def _storage(self) -> Storage:
         return self._cf.apiservice.storage
@@ -841,9 +828,13 @@ class Camera:
         written too, as the deck has it now. Makes one request per setting,
         each with its own timeout.
         """
-        values = {name: setting.get(timeout) for name, setting in self.writable_settings().items()}
+        values = self._read_writable(timeout)
         self.write_settings_file(file, values)
         return values
+
+    def _read_writable(self, timeout: float | None) -> dict[str, Any]:
+        """The value of every writable setting, read from the WiFi Camera Deck"""
+        return {name: setting.get(timeout) for name, setting in self.writable_settings().items()}
 
     def import_settings(self, file: IO[str], timeout: float | None = None) -> dict[str, Exception]:
         """Read a settings file and set its values on the WiFi Camera Deck. Nothing is stored.
@@ -880,59 +871,71 @@ class Camera:
 
     # Stored settings
 
-    def store_settings(self, values: dict[str, Any] | None = None, timeout: float | None = None) -> StoredSettings:
-        """Store settings in the Crazyflie, which sets them each time the WiFi Camera Deck comes up.
+    def store_settings(self, timeout: float | None = None) -> StoredSettings:
+        """Store the settings the WiFi Camera Deck has now in the Crazyflie, which sets them each time it comes up.
 
-        values is a dict of setting values by name, such as read_settings_file()
-        returns; None reads every writable setting from the deck now. They are
-        stored as the default script for CAMERA_CONTRACT, replacing the one
-        stored before, in the order of writable_settings() and without the
-        manual values whose auto mode is on (AUTO_CONTROLLED). The Crazyflie
-        needs storage 0.3 (StoreVersionError otherwise).
+        Reads every writable setting from the deck and stores them as the
+        default script for CAMERA_CONTRACT, at the version the deck was found
+        with, replacing the settings stored before. They are stored in the
+        order of writable_settings(), without the manual values whose auto
+        mode is on (AUTO_CONTROLLED), which the deck would reject. To store a
+        settings file, import_settings() it first. The Crazyflie needs storage
+        0.3 (StoreVersionError otherwise), and raises the errors of
+        StoredScript.commit(), with nothing stored then.
 
-        The new script holds only values: settings stored before and missing
-        from values are no longer stored. Storing a file that holds only some
-        settings therefore stores only those.
-
-        Other scripts that set camera settings are then deleted, so that the
-        settings are kept in one place, or reported: see StoredSettings.
-        Raises the errors of StoredScript.commit(), with nothing deleted then.
+        No other script is changed. Those that set camera settings after the
+        stored settings, and so win, are listed in StoredSettings.overridden:
+        unstore_all_settings() deletes them.
         """
-        if values is None:
-            values = {name: setting.get(timeout) for name, setting in self.writable_settings().items()}
-        writable = self.writable_settings()
         binding = self.binding(timeout)
+        values = self._values_to_set(self._read_writable(timeout))
+        writable = self.writable_settings()
         script = self._storage().stored(binding)
-        for name, value in self._values_to_set(values).items():
+        for name, value in values.items():
             setting = writable[name]
             script.set(setting.path, setting._wire_value(value), setting.value_type)
         script.commit(timeout)
-        return self._remove_other_camera_scripts(binding, timeout)
+        return StoredSettings(values, self._overriding_scripts(binding, timeout))
 
     def unstore_settings(self, timeout: float | None = None) -> list[ScriptInfo]:
-        """Delete every script stored for CAMERA_CONTRACT, the one of store_settings() included.
+        """Delete the settings that store_settings() stored. Returns the deleted scripts.
 
-        Works also without a WiFi Camera Deck on the connection. Returns the
-        deleted scripts. Scripts of the deck's endpoint are not touched.
+        Deletes the default script for CAMERA_CONTRACT, at every version, as
+        store_settings() of this or another cflib version wrote it. Other
+        scripts that set camera settings are not touched, see
+        unstore_all_settings(). Works also without a WiFi Camera Deck on the
+        connection. The deck keeps its settings until it restarts.
         """
         contract_id = parse_contract_spec(CAMERA_CONTRACT).contract_id
         removed = []
         for info in self._storage().scripts(timeout):
-            if isinstance(info.target, ContractTarget) and info.target.contract_id == contract_id:
-                self._storage().delete(info.target, info.name, timeout)
+            target = info.target
+            if (isinstance(target, ContractTarget) and target.contract_id == contract_id and not target.every
+                    and info.name == ''):
+                self._storage().delete(target, info.name, timeout)
                 removed.append(info)
         return removed
 
-    def _remove_other_camera_scripts(self, binding: ContractBinding, timeout: float | None) -> StoredSettings:
-        ours = ContractTarget(binding.spec.contract_id, binding.spec.major, binding.spec.minor)
+    def unstore_all_settings(self, timeout: float | None = None) -> UnstoredSettings:
+        """Delete every stored script that sets only camera settings, store_settings() ones included.
+
+        Deletes every script for CAMERA_CONTRACT, whatever its name, version or
+        target, and the scripts of the WiFi Camera Deck endpoint that set only
+        camera settings, such as values stored with
+        ApiserviceEndpoint.set(..., stored=True). Scripts that mix camera
+        settings with other values are kept, and listed in
+        UnstoredSettings.kept. Needs the WiFi Camera Deck on the connection to
+        recognise its scripts: CameraNotFoundError otherwise, with nothing
+        deleted. An error stops it, and leaves deleted what was deleted until
+        then. The deck keeps its settings until it restarts.
+        """
+        binding = self.binding(timeout)
         prefix = binding.namespace + '.'
         removed = []
-        overlapping = []
+        kept = []
         for info in self._storage().scripts(timeout):
-            if info.target == ours and info.name == '':
-                continue
             if isinstance(info.target, ContractTarget):
-                if info.target.contract_id == ours.contract_id:
+                if info.target.contract_id == binding.spec.contract_id:
                     self._storage().delete(info.target, info.name, timeout)
                     removed.append(info)
                 continue
@@ -944,5 +947,35 @@ class Camera:
                 self._storage().delete(info.target, info.name, timeout)
                 removed.append(info)
             elif camera_paths:
-                overlapping.append(info)
-        return StoredSettings(removed, overlapping)
+                kept.append(info)
+        return UnstoredSettings(removed, kept)
+
+    def _overriding_scripts(self, binding: ContractBinding, timeout: float | None) -> dict[str, list[ScriptInfo]]:
+        """The scripts that set camera settings after the default script for binding.spec, by setting name.
+
+        The Crazyflie runs the scripts for a contract before those of an
+        endpoint path, and for one contract by version, then name, the
+        default script first. So the endpoint's scripts all run after it, and
+        of the scripts for the contract, those for one endpoint at a later
+        version or with a name, when this deck serves their version.
+        """
+        ours = (binding.spec.major, binding.spec.minor, '')
+        prefix = binding.namespace + '.'
+        names = {setting.path: name for name, setting in self.all_settings().items()}
+        overridden: dict[str, list[ScriptInfo]] = {}
+        for info in self._storage().scripts(timeout):
+            target = info.target
+            if isinstance(target, ContractTarget):
+                if (target.contract_id != binding.spec.contract_id or target.every
+                        or not binding.contract.satisfies(target)
+                        or (target.major, target.minor, info.name) <= ours):
+                    continue
+                paths = [step.path for step in self._storage().read(target, info.name, timeout)]
+            elif target == binding.endpoint.path:
+                paths = [step.path[len(prefix):] for step in self._storage().read(target, info.name, timeout)
+                         if step.path.startswith(prefix)]
+            else:
+                continue
+            for path in dict.fromkeys(paths):
+                overridden.setdefault(names.get(path, path), []).append(info)
+        return overridden

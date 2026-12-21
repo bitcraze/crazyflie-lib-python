@@ -91,7 +91,8 @@ from .apiservice_codec import ValueType
 __author__ = 'Bitcraze AB'
 __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'ContractTarget', 'ScriptInfo',
            'StepResult', 'ScriptResults', 'RunResults', 'ScriptNotFoundError', 'TargetOfflineError',
-           'StoreFullError', 'StoreVersionError', 'SettingNotStoredError', 'SettingStoreUnknownError',
+           'TargetAmbiguousError', 'StoreFullError', 'StoreVersionError', 'SettingNotStoredError',
+           'SettingStoreUnknownError',
            'PersistentStorageFullError', 'WriteSessionLostError', 'WriteInterruptedError',
            'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'STORE_VERSIONS',
            'DEFAULT_STORE_TIMEOUT',
@@ -211,6 +212,7 @@ class SettingStoreUnknownError(ApiserviceError):
 # exception. The firmware documentation and the shared storage spec declare
 # them stable, so they can be matched on.
 _TARGET_NOT_ONLINE = 'target not online'
+_TARGET_AMBIGUOUS = 'target ambiguous'
 _STORAGE_FULL = 'storage full'
 _NO_WRITE_SESSION = 'no write session'
 _NO_ROOM = 'not enough room in persistent storage'
@@ -231,6 +233,24 @@ class TargetOfflineError(EndpointError):
         self.target = target
         self.args = ('{} is not online: a script can only be written while its endpoint is attached and ready '
                      '({})'.format(target, detail),)
+
+
+class TargetAmbiguousError(EndpointError):
+    """The store refused to write a script for one endpoint: several serve its contract.
+
+    A script of a ContractBinding is for the one endpoint that serves the
+    contract, so that settings such as a deck's WiFi never go to two decks.
+    Write it once only one deck with the contract is attached, record it for
+    every endpoint (stored(..., every=True)), or record it for one deck's
+    endpoint. code (COMMAND_REJECTED) and detail are those of the
+    EndpointError the store answered; target is the ContractTarget.
+    """
+
+    def __init__(self, code, detail, target):
+        super().__init__(code, detail)
+        self.target = target
+        self.args = ('Several endpoints serve {}, and the script is for one: attach only one, store it for every '
+                     'endpoint, or store it for one endpoint ({})'.format(target, detail),)
 
 
 class StoreFullError(EndpointError):
@@ -453,8 +473,9 @@ def _target_of(target, allow_path):
     """The target of a script ID: an endpoint path, or a ContractTarget.
 
     An ApiserviceEndpoint targets its path. A ContractBinding targets its
-    contract, at the version it was found with (ContractBinding.spec). With
-    allow_path, an endpoint path or a ContractTarget is taken as it is.
+    contract, at the version it was found with (ContractBinding.spec), on one
+    endpoint. With allow_path, an endpoint path or a ContractTarget is taken
+    as it is: a script for every endpoint is named by its ContractTarget.
     """
     if isinstance(target, ApiserviceEndpoint):
         return target.path
@@ -491,16 +512,18 @@ def path_script_name(path):
                      'instead.'.format(path, rule))
 
 
-def stored(target, name=''):
+def stored(target, name='', *, every=False):
     """Start recording the script name of target, an ApiserviceEndpoint or a ContractBinding.
 
     Same as cf.apiservice.storage.stored(). A commit with steps needs the
     target to be online (attached and ready), or it raises
     TargetOfflineError; committing no steps deletes the script, online or not.
+    every=True, for a ContractBinding only, records a script for every
+    endpoint that serves the contract, see StoredScript.
     """
     _target_of(target, allow_path=False)
     endpoint = target.endpoint if isinstance(target, ContractBinding) else target
-    return endpoint._apiservice.storage.stored(target, name)
+    return endpoint._apiservice.storage.stored(target, name, every=every)
 
 
 class StoredScript:
@@ -518,10 +541,18 @@ class StoredScript:
 
     A script for a contract (storage 0.3) records paths relative to
     the contract, such as 'exposure' for bcCam.camera. The Crazyflie sends it
-    to whichever endpoint serves the contract at a matching version: the same
+    to an endpoint that serves the contract at a matching version: the same
     major and at least the minor of ContractBinding.spec. Each step is sent
     with the namespace the endpoint mounts the contract at before its path,
     such as camera.exposure, so its size counts the namespace too.
+
+    By default a script for a contract is for the one endpoint that serves
+    it, such as a deck's WiFi settings, which must not go to two decks:
+    while several serve the contract, commit() raises TargetAmbiguousError
+    and the Crazyflie does not run it. every=True makes it a script for
+    every endpoint that serves the contract, such as the same settings for
+    two LED decks: it runs on each, and must fit and be allowed on each. To
+    reach one given deck among several, record a script of its endpoint.
 
     name is '' for the target's default script, or a-z, 0-9, _ and ., at
     most 40 bytes (ValueError otherwise). Scripts of one target replay in
@@ -547,8 +578,12 @@ class StoredScript:
     no longer record or commit.
     """
 
-    def __init__(self, storage, target, name=''):
+    def __init__(self, storage, target, name='', *, every=False):
+        if every and not isinstance(target, ContractBinding):
+            raise ValueError('every=True is for a script of a contract, from a ContractBinding')
         self.target = _target_of(target, allow_path=False)
+        if every:
+            self.target = self.target._replace(every=True)
         self.name = name
         # Checks the name and the target
         self._script_id = encode_script_id(self.target, name)
@@ -762,9 +797,9 @@ class Storage:
         self.version = None
         self._limits_cache = None
 
-    def stored(self, target, name=''):
+    def stored(self, target, name='', *, every=False):
         """Start recording the script name of target, an ApiserviceEndpoint or a ContractBinding. See StoredScript."""
-        return StoredScript(self, target, name)
+        return StoredScript(self, target, name, every=every)
 
     def scripts(self, timeout=None):
         """The scripts in the store, in replay order, as a list of ScriptInfo.
@@ -1084,6 +1119,8 @@ class Storage:
         except EndpointError as e:
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_NOT_ONLINE:
                 raise TargetOfflineError(e.code, e.detail, target) from None
+            if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_AMBIGUOUS:
+                raise TargetAmbiguousError(e.code, e.detail, target) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _STORAGE_FULL:
                 raise StoreFullError(e.code, e.detail) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _NO_ROOM:

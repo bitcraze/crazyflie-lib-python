@@ -149,6 +149,8 @@ class FirmwareErrno(IntEnum):
     EINVAL = 22
     EPROTO = 71
     EBADMSG = 77
+    # A script for one endpoint while several serve its contract (API storage)
+    ENOTUNIQ = 80
     ENOSYS = 88
     ECONNRESET = 104
     ENOBUFS = 105

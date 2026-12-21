@@ -359,7 +359,7 @@ A target is an `ApiserviceEndpoint` or an endpoint path such as `'deck:bcCam'`; 
 
 | Method | Description |
 |--------|-------------|
-| `stored(endpoint, name='')` | A new recorder, the same as `stored()` above. |
+| `stored(target, name='', *, every=False)` | A new recorder, the same as `stored()` above. `every` is for a script of a contract, see [Scripts for a contract](#scripts-for-a-contract). |
 | `scripts(timeout=None)` | The stored scripts, in run order, as `ScriptInfo(target, name, crc, size)`. `size` and `crc` are those of the steps as `read()` gets them, secret values masked. The list is read in pages by index, so a write by another client meanwhile can skip or repeat an entry. |
 | `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. From `storage` 0.2 the script is read in pages, each with the CRC of the whole script; when the script is rewritten between two pages, it is read again, once. |
 | `delete(target, name='', timeout=None)` | Delete a script. Deleting a script that does not exist is not an error. Works whether or not the target is online, so a path deletes the scripts of a deck that is no longer attached. After a timeout, whether the script was deleted is unknown: check with `scripts()`. |
@@ -403,6 +403,9 @@ own subclass of `EndpointError`, with the same `code` and `detail`:
 
 * `TargetOfflineError` (detail `target not online`, the endpoint path in `.target`): a script with steps targets
   an endpoint that is not online.
+* `TargetAmbiguousError` (detail `target ambiguous`, the `ContractTarget` in `.target`), storage 0.3: a script
+  for one endpoint of a contract while several endpoints serve it, see
+  [Scripts for a contract](#scripts-for-a-contract).
 * `StoreFullError` (detail `storage full`): the store has no slot or no bytes left in its budget for the script.
 * `PersistentStorageFullError`, a `StoreFullError` (detail `not enough room in persistent storage`): the
   Crazyflie's persistent storage has no room for the script. The store shares it with persistent parameters and
@@ -436,7 +439,8 @@ deck:bcCam/fixed_exposure:
 A `StepResult` has `ok`, `skipped` and `outcome` (`'OK'`, `'skipped'`, or the name of the error), and the raw
 `status` and `api_error`. `status` is 0 when the endpoint answered, or a firmware error number (`FirmwareErrno`):
 `ENOTCONN` when the endpoint was not ready, `ENOENT` when it does not exist, `ETIMEDOUT` when it did not answer,
-`ECANCELED` for a skipped step, and `EBUSY` (16) when the step was not sent because an earlier step, ended by the
+`ECANCELED` for a skipped step, `ENOTUNIQ` (80) when a script for one endpoint of a contract was not run because
+several serve it (see [Scripts for a contract](#scripts-for-a-contract)), and `EBUSY` (16) when the step was not sent because an earlier step, ended by the
 store's 5 s step guard, was still waiting for its answer. `api_error` is the endpoint's `ApiserviceErrorCode` when
 it refused the step, for example `BUSY` when it was still busy at the end of the retries.
 `results.failed()` lists the failed steps, skipped ones excluded.
@@ -463,9 +467,39 @@ targets the version the binding was found with (`ContractBinding.spec`, `bcCam.c
 endpoint serves it when it has the same major and at least that minor, so a deck with `bcCam.camera` 1.2 runs it
 too. The namespace counts toward each step's size against the endpoint's `max_request`, as it is sent with it.
 
-`scripts()` and `run_all()` list and report these scripts with a `ContractTarget(contract_id, major, minor)` as
-their target, printed as for example `contract bcCam.camera@1.0`. `read()`, `run()`, `results()` and `delete()`
-take a `ContractTarget` or a `ContractBinding` as their target. A store older than 0.3 cannot write them:
+A script for a contract is for **one endpoint** by default: it runs only while a single ready endpoint serves the
+contract. This suits settings that must not go to two decks at once, such as the WiFi of a camera deck. While
+several endpoints serve the contract:
+
+* `commit()` raises `TargetAmbiguousError` and writes nothing;
+* the Crazyflie does not replay or run the script: each of its steps fails with `ENOTUNIQ` (80), and the console
+  says that the script is served by several endpoints and was not run.
+
+With `every=True` the script is for **every endpoint** that serves the contract, such as the same settings for an
+LED deck on top and one below (`led.ring` is a made-up contract for the example):
+
+```python
+leds = cf.apiservice.find_contracts('led.ring@1.0')[0]   # any of the bindings: the script is for the contract
+with cf.apiservice.storage.stored(leds, every=True) as script:
+    script.set('brightness', 128, ValueType.U8)
+```
+
+The Crazyflie replays it on each endpoint when that endpoint comes up, and `run()` runs it on each in turn. A
+commit checks it against each serving endpoint: each step must fit each endpoint's `max_request` with its
+namespace, and a step under a trusted-write contract needs USB if any of them protects the contract. The
+`RunResults` of a script has one set of step results: after a run on several endpoints, those of the first run
+that failed, or of the last run when all succeeded. `every=True` is for a `ContractBinding` only (`ValueError`
+otherwise). To reach one given deck among several, record a script for its endpoint instead.
+
+A write session of a large script (see above) is tied to the endpoints that served the contract when it started:
+when one comes up or goes away before the commit, the commit raises `TargetOfflineError` and writes nothing.
+
+`scripts()` and `run_all()` list and report these scripts with a `ContractTarget(contract_id, major, minor, every)`
+as their target, printed as for example `contract bcCam.camera@1.0`, or `contract led.ring@1.0 on every endpoint`.
+A script for one endpoint and a script for every endpoint of the same contract and name are two scripts.
+`read()`, `run()`, `results()` and `delete()` take a `ContractTarget` or a `ContractBinding` as their target; a
+`ContractBinding` names the script for one endpoint, so pass a `ContractTarget` with `every=True` for the other. A
+store older than 0.3 cannot write them:
 `commit()` raises `StoreVersionError`. Such a store deletes the scripts it cannot read at boot, so after a
 firmware downgrade they are gone.
 
@@ -578,6 +612,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `PersistentStorageFullError` | API storage: a script cannot be written because the Crazyflie's persistent storage has no room for it, even if `free()` shows room. A `StoreFullError`. In `cflib.crazyflie.apiservice_storage`. |
 | `StoreVersionError` | API storage: `cf:stm32` does not serve a `storage` version this library speaks. In `cflib.crazyflie.apiservice_storage`. |
 | `TargetOfflineError` | API storage: a script with steps cannot be written because its endpoint is not attached and ready (deletes work offline). An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
+| `TargetAmbiguousError` | API storage: a script for one endpoint of a contract cannot be written because several endpoints serve the contract. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteSessionLostError` | API storage: the store ended the write session of a large script before its commit: it was idle for 10 s, or the Crazyflie restarted or reformatted its storage. Nothing of the session was written; commit again. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteInterruptedError` | API storage: the write session of a large script timed out or lost its link before its commit was sent. Nothing was written, the old script is kept. The timeout or disconnect error is in `__cause__`. In `cflib.crazyflie.apiservice_storage`. |
 

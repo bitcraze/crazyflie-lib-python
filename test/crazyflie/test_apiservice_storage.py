@@ -84,6 +84,7 @@ from cflib.crazyflie.apiservice_storage import stored
 from cflib.crazyflie.apiservice_storage import StoredScript
 from cflib.crazyflie.apiservice_storage import StoreFullError
 from cflib.crazyflie.apiservice_storage import StoreVersionError
+from cflib.crazyflie.apiservice_storage import TargetAmbiguousError
 from cflib.crazyflie.apiservice_storage import TargetOfflineError
 from cflib.crazyflie.apiservice_storage import WriteInterruptedError
 from cflib.crazyflie.apiservice_storage import WriteSessionLostError
@@ -129,6 +130,8 @@ class FakeStore:
         self.write_error = None
         # Whether an endpoint path is registered and ready: writes and deletes need it
         self.is_online = lambda target: True
+        # A contract target for one endpoint that several endpoints serve
+        self.is_ambiguous = lambda target: False
         # Hold storage.run; while it is held (running), the store answers nothing else
         self.hold_run = False
         self.running = False
@@ -287,6 +290,8 @@ class FakeStore:
             decode_steps(steps)
             if not self.is_online(key[0]):
                 return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+            if self.is_ambiguous(key[0]):
+                return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target ambiguous')
             refusal = self._check_room(request, key, len(steps))
             if refusal is not None:
                 return refusal
@@ -324,6 +329,8 @@ class FakeStore:
             return error(request, ApiserviceErrorCode.INVALID_VALUE, b'script too large')
         if not self.is_online(key[0]):
             return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+        if self.is_ambiguous(key[0]):
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target ambiguous')
         refusal = self._check_room(request, key, size)
         if refusal is not None:
             return refusal
@@ -384,6 +391,8 @@ class FakeStore:
             return error(request, ApiserviceErrorCode.INVALID_VALUE, b'crc mismatch')
         if not self.is_online(session['key'][0]):
             return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target not online')
+        if self.is_ambiguous(session['key'][0]):
+            return error(request, ApiserviceErrorCode.COMMAND_REJECTED, b'target ambiguous')
         self.scripts[session['key']] = session['steps']
         self.last_results.pop(session['key'], None)
         return ok(request)
@@ -1922,6 +1931,62 @@ class ContractTargetTest(StorageTestBase):
         with self.assertRaises(TargetOfflineError) as cm:
             script.commit()
         self.assertIn('contract bcCam.camera@1.0', str(cm.exception))
+
+    def test_a_binding_script_is_for_one_endpoint(self):
+        script = stored(self.camera_binding())
+        self.assertFalse(script.target.every)
+        script.set('exposure', 400, ValueType.U16)
+        script.commit()
+        request = self.store_requests(MessageKind.CMD, 'storage.write')[0]
+        self.assertEqual(0x01, decode_value(request[3 + len('storage.write'):]).value[0])
+
+    def test_every_records_a_script_for_every_endpoint(self):
+        every = ContractTarget('bcCam.camera', 1, 0, every=True)
+        self.store.is_online = lambda target: target == every
+
+        # Test
+        with stored(self.camera_binding(), 'night', every=True) as script:
+            script.set('exposure', 400, ValueType.U16)
+
+        # Assert: target type 0x02, listed, read and deleted by its ContractTarget
+        request = self.store_requests(MessageKind.CMD, 'storage.write')[0]
+        self.assertEqual(b'\x02\x0cbcCam.camera\x01\x00\x05night' + self.step('exposure', 400),
+                         decode_value(request[3 + len('storage.write'):]).value)
+        self.assertIn(every, [info.target for info in self.sut.storage.scripts()])
+        self.assertEqual(['exposure'], [step.path for step in self.sut.storage.read(every, 'night')])
+        self.sut.storage.delete(every, 'night')
+        self.assertNotIn((every, 'night'), self.store.scripts)
+
+    def test_every_is_only_for_a_binding(self):
+        with self.assertRaisesRegex(ValueError, 'every=True is for a script of a contract'):
+            stored(self.cam(), every=True)
+
+    def test_ambiguous_target_is_reported(self):
+        # Fixture: two decks serve bcCam.camera
+        self.store.is_ambiguous = lambda target: target == self.CAMERA
+        script = stored(self.camera_binding())
+        script.set('exposure', 400, ValueType.U16)
+
+        # Test and assert
+        with self.assertRaises(TargetAmbiguousError) as cm:
+            script.commit()
+        self.assertEqual(self.CAMERA, cm.exception.target)
+        self.assertEqual('target ambiguous', cm.exception.detail)
+        self.assertIn('Several endpoints serve contract bcCam.camera@1.0', str(cm.exception))
+        self.assertNotIn((self.CAMERA, ''), self.store.scripts)
+
+    def test_ambiguous_target_is_reported_for_a_write_session(self):
+        # Fixture: a script that needs a write session
+        self.store.max_script = 1024
+        self.store.is_ambiguous = lambda target: target == self.CAMERA
+        script = stored(self.camera_binding())
+        for i in range(3):
+            script.set('x{}'.format(i), 'x' * 200)
+
+        # Test and assert
+        with self.assertRaises(TargetAmbiguousError):
+            script.commit()
+        self.assertNotIn((self.CAMERA, ''), self.store.scripts)
 
 
 class NoStoreTest(StorageTestBase):

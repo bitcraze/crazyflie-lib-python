@@ -125,6 +125,11 @@ class ScriptIdTest(unittest.TestCase):
         # The default script of bcCam.camera 1.0, as in the firmware's storage doc
         self.assertEqual(bytes.fromhex('010c') + b'bcCam.camera' + bytes.fromhex('010000'),
                          encode_script_id(ContractTarget('bcCam.camera', 1, 0)))
+        # The same, for every endpoint
+        self.assertEqual(bytes.fromhex('020c') + b'bcCam.camera' + bytes.fromhex('010000'),
+                         encode_script_id(ContractTarget('bcCam.camera', 1, 0, every=True)))
+        with self.assertRaises(TypeError):
+            encode_script_id(ContractTarget('bcCam.camera', 1, 0, every=1))
         encode_script_id(ContractTarget('x' * 24, 0, 255))
         bad = (ContractTarget('', 1, 0), ContractTarget('x' * 25, 1, 0), ContractTarget('bc\tCam', 1, 0),
                ContractTarget('bcCam.camera', 256, 0), ContractTarget('bcCam.camera', 1, -1))
@@ -135,8 +140,16 @@ class ScriptIdTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_script_id(ContractTarget('bcCam.camera', 1, 0), 'Bad')
 
+    def test_contract_target_for_every_endpoint(self):
+        target = ContractTarget('led.ring', 1, 0, every=True)
+        data = script_id_of(target, 'top')
+        self.assertEqual((target, 'top', len(data)), decode_script_id(data))
+        self.assertEqual('contract led.ring@1.0 on every endpoint', str(target))
+        self.assertEqual('contract led.ring@1.0', str(target._replace(every=False)))
+        self.assertNotEqual(target, target._replace(every=False))
+
     def test_malformed(self):
-        for data in (b'', b'\x02\x01a\x00', b'\x00\x05ab', b'\x00\x01a', b'\x00\x01a\x03ab', b'\x00\x01a\x01\xff',
+        for data in (b'', b'\x03\x01a\x00', b'\x00\x05ab', b'\x00\x01a', b'\x00\x01a\x03ab', b'\x00\x01a\x01\xff',
                      b'\x01\x01a\x01', b'\x01\x01a\x01\x00'):
             with self.subTest(data=data):
                 with self.assertRaises(MalformedValueError):

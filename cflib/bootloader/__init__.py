@@ -25,6 +25,7 @@
 """
 Bootloading utilities for the Crazyflie.
 """
+import hashlib
 import json
 import logging
 import sys
@@ -341,7 +342,7 @@ class Bootloader:
                     current_index = self._flash_deck_incrementally(deck_artifacts, deck_targets, current_index,
                                                                    enable_console_log=enable_console_log,
                                                                    boot_delay=boot_delay)
-                    if self.progress_cb:
+                    if self.progress_cb and current_index != -1:
                         self.progress_cb('Deck updated! Restarting...', int(100))
                     if current_index != -1:
                         PowerSwitch(self.clink).reboot_to_fw()
@@ -616,6 +617,25 @@ class Bootloader:
         # Crazyflie at appropriate places.
         print(text, end='')
 
+    def _deck_has_firmware(self, deck, firmware: bytes) -> bool:
+        """
+        True if the deck memory already contains the firmware, verified by a SHA-256 of the whole
+        firmware computed on the Crazyflie side. False if the deck does not support it.
+        """
+        if not deck.supports_sha256:
+            return False
+
+        if self.progress_cb:
+            self.progress_cb(f'Checking deck {deck.name} firmware', 0)
+
+        try:
+            digest = deck.sha256(0, len(firmware))
+        except Exception as e:
+            logger.warning(f'Could not compute SHA-256 of deck {deck.name}: {e}')
+            return False
+
+        return digest is not None and digest == hashlib.sha256(firmware).digest()
+
     def _flash_deck_incrementally(self, artifacts: List[FlashArtifact], targets: List[Target], start_index: int,
                                   enable_console_log: Optional[bool] = False, boot_delay=0.0):
         flash_all_targets = len(targets) == 0
@@ -706,6 +726,16 @@ class Bootloader:
                     print(f'Deck {deck.name} bootloader not active yet. Retrying...')
                     time.sleep(0.5)
                     deck = mgr.query_decks()[deck_index]
+
+                if self._deck_has_firmware(deck, deck_artifact.content):
+                    print(f'Deck {deck.name} already has this firmware, skipping')
+                    if self.progress_cb:
+                        self.progress_cb(f'Deck {deck.name} already up to date', 100)
+                    if deck.supports_reset_to_fw:
+                        deck.reset_to_fw()
+                        continue
+                    # Restart the Crazyflie to leave the deck bootloader, as after flashing
+                    return deck_index + 1
 
                 progress_cb = self.progress_cb
                 if not progress_cb:

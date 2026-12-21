@@ -500,7 +500,8 @@ that failed, or of the last run when all succeeded. `every=True` is for a `Contr
 otherwise). To reach one given deck among several, record a script for its endpoint instead.
 
 A write session of a large script (see above) is tied to the endpoints that served the contract when it started:
-when one comes up or goes away before the commit, the commit raises `TargetOfflineError` and writes nothing.
+when one comes up or goes away before the commit, the commit raises `TargetOfflineError` and writes nothing, or
+`TargetAmbiguousError` when a second endpoint now serves the contract of a script for one endpoint.
 
 `scripts()` and `run_all()` list and report these scripts with a `ContractTarget(contract_id, major, minor, every)`
 as their target, printed as for example `contract bcCam.camera@1.0`, or `contract led.ring@1.0 on every endpoint`.

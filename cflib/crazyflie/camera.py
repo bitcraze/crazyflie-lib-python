@@ -104,8 +104,8 @@ if TYPE_CHECKING:
     from .apiservice_storage import Storage
 
 __author__ = 'Bitcraze AB'
-__all__ = ['Camera', 'CameraNotFoundError', 'CameraSetting', 'ReadOnlyCameraSetting', 'CameraFraming',
-           'Rect', 'Factor', 'ZoneWeights', 'Rgb', 'ColorMatrix', 'Gamma', 'GAMMA_INPUTS', 'LensShadingGains',
+__all__ = ['Camera', 'CameraNotFoundError', 'CameraAmbiguousError', 'CameraSetting', 'ReadOnlyCameraSetting',
+           'CameraFraming', 'Rect', 'Factor', 'ZoneWeights', 'Rgb', 'ColorMatrix', 'Gamma', 'GAMMA_INPUTS', 'LensShadingGains',
            'CAMERA_CONTRACT', 'AUTO_CONTROLLED', 'CameraSettingsFileError', 'StoredSettings',
            'UnstoredSettings', 'SETTINGS_FILE_TYPE']
 
@@ -136,12 +136,27 @@ T = TypeVar('T')
 
 
 class CameraNotFoundError(ApiserviceError):
-    """No WiFi Camera Deck on this connection, or more than one.
+    """No WiFi Camera Deck on this connection, or more than one (CameraAmbiguousError).
 
     No endpoint serves CAMERA_CONTRACT: no WiFi Camera Deck is mounted, its
     firmware is older than the contract, it did not answer, or the Crazyflie
     firmware has no API Service bridge or no WiFi Camera Deck driver.
     """
+
+
+class CameraAmbiguousError(CameraNotFoundError):
+    """More than one WiFi Camera Deck serves CAMERA_CONTRACT on this connection.
+
+    cf.camera talks to one deck, so it does not pick one: use
+    cf.apiservice.find_contracts(CAMERA_CONTRACT) to reach each. The stored
+    camera settings are for one deck too, and the Crazyflie does not apply
+    them while several are attached. matches lists the ContractBindings
+    found.
+    """
+
+    def __init__(self, message: str, matches: list[ContractBinding] | None = None) -> None:
+        super().__init__(message)
+        self.matches = list(matches or [])
 
 
 class CameraSettingsFileError(ValueError):
@@ -157,16 +172,13 @@ class CameraSettingsFileError(ValueError):
 class StoredSettings(NamedTuple):
     """What store_settings() stored, and what changes it when the WiFi Camera Deck comes up.
 
-    values are the stored values, by setting name. overridden lists, by
-    setting name, the other stored scripts that set the setting after the
-    stored settings when this deck comes up, and so win: values stored for
-    the deck's endpoint, and named scripts for CAMERA_CONTRACT. Empty when
-    the stored settings are what the deck gets. A name in overridden that is
-    not a setting is a path of the contract that such a script sets, such
-    as a command.
+    values are the stored values, by setting name. overridden is what
+    Camera.overridden_settings() gives right after storing, or None when it
+    could not be read then (the settings are stored all the same): call
+    overridden_settings() again.
     """
     values: dict[str, Any]
-    overridden: dict[str, list[ScriptInfo]]
+    overridden: dict[str, list[ScriptInfo]] | None
 
 
 class UnstoredSettings(NamedTuple):
@@ -697,7 +709,7 @@ class Camera:
         except ContractNotFoundError as e:
             raise CameraNotFoundError(str(e)) from e
         except AmbiguousContractError as e:
-            raise CameraNotFoundError(str(e)) from e
+            raise CameraAmbiguousError(str(e), e.matches) from e
 
     def endpoint(self, timeout: float | None = None) -> ApiserviceEndpoint:
         """The API Service endpoint of the WiFi Camera Deck. Raises CameraNotFoundError.
@@ -747,7 +759,11 @@ class Camera:
         return {name: setting.get(timeout) for name, setting in self.all_settings().items()}
 
     def writable_settings(self) -> dict[str, CameraSetting[Any]]:
-        """Every setting that can be written, by name, in the order to set them: auto modes first"""
+        """Every setting that can be written, by name, in the order to set them.
+
+        Each auto mode comes before the manual values it controls
+        (AUTO_CONTROLLED).
+        """
         return {name: setting for name, setting in self.all_settings().items() if isinstance(setting, CameraSetting)}
 
     # Settings files
@@ -884,8 +900,10 @@ class Camera:
         StoredScript.commit(), with nothing stored then.
 
         No other script is changed. Those that set camera settings after the
-        stored settings, and so win, are listed in StoredSettings.overridden:
-        unstore_all_settings() deletes them.
+        stored settings, and so win, are listed in StoredSettings.overridden,
+        see overridden_settings(): unstore_all_settings() deletes them. Once
+        the settings are stored, an error while listing those does not
+        raise: overridden is None then.
         """
         binding = self.binding(timeout)
         values = self._values_to_set(self._read_writable(timeout))
@@ -895,7 +913,24 @@ class Camera:
             setting = writable[name]
             script.set(setting.path, setting._wire_value(value), setting.value_type)
         script.commit(timeout)
-        return StoredSettings(values, self._overriding_scripts(binding, timeout))
+        try:
+            overridden = self._overriding_scripts(binding, timeout)
+        except ApiserviceError:
+            overridden = None
+        return StoredSettings(values, overridden)
+
+    def overridden_settings(self, timeout: float | None = None) -> dict[str, list[ScriptInfo]]:
+        """The stored scripts that set camera settings after the stored settings, by setting name.
+
+        When this WiFi Camera Deck comes up, the Crazyflie runs them after the
+        settings store_settings() stores, so their values win: values stored
+        for the deck's endpoint (ApiserviceEndpoint.set(..., stored=True)),
+        and named or newer scripts for CAMERA_CONTRACT. Empty when the stored
+        settings are what the deck gets. A name that is not a setting is a
+        path of the contract that such a script sets, such as a command.
+        Reads each such script: one request per script, plus the list.
+        """
+        return self._overriding_scripts(self.binding(timeout), timeout)
 
     def unstore_settings(self, timeout: float | None = None) -> list[ScriptInfo]:
         """Delete the settings that store_settings() stored. Returns the deleted scripts.

@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-Export, import and store the WiFi Camera Deck settings, as the Crazyflie client does.
+Export, import and store the WiFi Camera Deck settings with cf.camera.
 
     python3 camera_settings_file.py export settings.yaml
     python3 camera_settings_file.py import settings.yaml
@@ -75,6 +75,9 @@ def store_settings(camera, file_name):
         import_settings(camera, file_name)
     result = camera.store_settings()
     print('Stored {} settings. The Crazyflie sets them each time the deck comes up.'.format(len(result.values)))
+    if result.overridden is None:
+        print('Could not list the stored scripts that override them')
+        return
     for name, scripts in result.overridden.items():
         print('{} is set again after them by {}'.format(name, ', '.join(str(script) for script in scripts)))
 

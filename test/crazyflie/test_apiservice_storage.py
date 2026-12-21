@@ -36,7 +36,9 @@ from test.crazyflie.test_apiservice import HOLD
 from test.crazyflie.test_apiservice import ok
 from test.crazyflie.test_apiservice import value
 from test.crazyflie.test_apiservice import wait_until
+from test.crazyflie.test_camera import full_values
 from unittest import mock
+from unittest.mock import Mock
 
 from cflib.crazyflie.apiservice import ApiserviceBusyError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
@@ -88,6 +90,7 @@ from cflib.crazyflie.apiservice_storage import TargetAmbiguousError
 from cflib.crazyflie.apiservice_storage import TargetOfflineError
 from cflib.crazyflie.apiservice_storage import WriteInterruptedError
 from cflib.crazyflie.apiservice_storage import WriteSessionLostError
+from cflib.crazyflie.camera import Camera
 
 STORE_ID = 0
 CAM_ID = 1
@@ -197,12 +200,14 @@ class FakeStore:
         return error(request, ApiserviceErrorCode.UNKNOWN_PATH, b'no such path')
 
     def _ordered(self):
-        # Endpoint targets in path byte order, then name order (contract targets after them)
+        # The firmware's replay order: contract targets for every endpoint, then for one,
+        # then endpoint targets; by contract ID or path, version, then name
         def key(item):
             target, name = item[0]
             if isinstance(target, ContractTarget):
-                return (1, target.contract_id.encode(), name.encode())
-            return (0, target.encode(), name.encode())
+                return (0 if target.every else 1, target.contract_id.encode(), target.major, target.minor,
+                        name.encode())
+            return (2, target.encode(), 0, 0, name.encode())
         return sorted(self.scripts.items(), key=key)
 
     @staticmethod
@@ -1835,10 +1840,11 @@ class ContractTargetTest(StorageTestBase):
         scripts = self.sut.storage.scripts()
 
         # Assert
-        self.assertEqual([('deck:bcCam', ''), (self.WIFI, '')], [(info.target, info.name) for info in scripts])
-        self.assertEqual(b'\x01\x04wifi\x01\x00\x00', scripts[1].script_id)
+        # In run order: contract targets first
+        self.assertEqual([(self.WIFI, ''), ('deck:bcCam', '')], [(info.target, info.name) for info in scripts])
+        self.assertEqual(b'\x01\x04wifi\x01\x00\x00', scripts[0].script_id)
         self.assertEqual('contract wifi@1.0 (default): 23 B, crc 0x{:08x}'.format(zlib.crc32(STEP_EXPOSURE)),
-                         str(scripts[1]))
+                         str(scripts[0]))
 
     def test_run_all_completes_their_results(self):
         # Fixture: only the first group fits the answer
@@ -1848,10 +1854,10 @@ class ContractTargetTest(StorageTestBase):
         results = self.sut.storage.run_all()
 
         # Assert
-        self.assertEqual(['deck:bcCam', self.WIFI], [script.target for script in results.scripts])
+        self.assertEqual([self.WIFI, 'deck:bcCam'], [script.target for script in results.scripts])
         self.assertTrue(results.ok)
         request = self.store_requests(MessageKind.CMD, 'storage.results')[0]
-        self.assertEqual(script_id_of(self.WIFI, ''), decode_value(request[18:]).value)
+        self.assertEqual(script_id_of('deck:bcCam', ''), decode_value(request[18:]).value)
 
     def test_results_of_a_contract_target(self):
         # Fixture
@@ -1987,6 +1993,29 @@ class ContractTargetTest(StorageTestBase):
         with self.assertRaises(TargetAmbiguousError):
             script.commit()
         self.assertNotIn((self.CAMERA, ''), self.store.scripts)
+
+    def test_camera_store_settings_writes_one_script_for_the_contract(self):
+        # Fixture: cf.camera on this store, the deck holding a value for every setting
+        self.store.max_script = 1024
+        camera = Camera(Mock(apiservice=self.sut))
+        camera.binding = lambda timeout=None: self.camera_binding()
+        camera._read_writable = lambda timeout: full_values(camera)
+
+        # Test
+        result = camera.store_settings()
+
+        # Assert: the default script for one endpoint of bcCam.camera@1.0, every value
+        # with its path relative to the contract, within the default limits
+        steps = self.store.scripts[(self.CAMERA, '')]
+        self.assertEqual(927, len(steps))
+        stored_steps = self.sut.storage.read(self.CAMERA)
+        self.assertEqual(35, len(stored_steps))
+        self.assertEqual(list(result.values), [step.path for step in stored_steps])
+        self.assertEqual(b'\x01\x0cbcCam.camera\x01\x00\x00', self.sut.storage.scripts()[0].script_id)
+        # The fixture's script for the deck sets camera.exposure, and runs after it
+        self.assertEqual({'exposure': [('deck:bcCam', '')]},
+                         {name: [(info.target, info.name) for info in scripts]
+                          for name, scripts in result.overridden.items()})
 
 
 class NoStoreTest(StorageTestBase):

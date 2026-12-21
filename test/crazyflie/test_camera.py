@@ -33,6 +33,7 @@ import yaml
 from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
+from cflib.crazyflie.apiservice import ApiserviceTimeoutError
 from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import MalformedValueError
@@ -45,6 +46,7 @@ from cflib.crazyflie.apiservice_codec import ContractTarget
 from cflib.crazyflie.apiservice_storage import ScriptInfo
 from cflib.crazyflie.camera import Camera
 from cflib.crazyflie.camera import CAMERA_CONTRACT
+from cflib.crazyflie.camera import CameraAmbiguousError
 from cflib.crazyflie.camera import CameraFraming
 from cflib.crazyflie.camera import CameraNotFoundError
 from cflib.crazyflie.camera import CameraSettingsFileError
@@ -90,8 +92,11 @@ class LookupTest(CameraTestBase):
         with self.assertRaises(CameraNotFoundError):
             self.camera.endpoint()
 
-    def test_more_than_one_deck_raises_camera_not_found(self):
+    def test_more_than_one_deck_raises_camera_ambiguous(self):
         self.cf.apiservice.contract.side_effect = AmbiguousContractError(CAMERA_CONTRACT, [])
+        with self.assertRaises(CameraAmbiguousError):
+            self.camera.binding()
+        # Still a CameraNotFoundError, for callers that only catch that
         with self.assertRaises(CameraNotFoundError):
             self.camera.binding()
 
@@ -708,6 +713,22 @@ class StoreSettingsTest(StorageTestBase):
         self.storage.delete.assert_not_called()
         self.assertEqual({'exposure': [named, single_setting], 'restart': [named], 'color': [newer, mixed]},
                          result.overridden)
+
+    def test_overridden_settings_without_storing(self):
+        single_setting = self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure'])
+        self.storage.scripts.return_value = [ScriptInfo(self.OURS, '', 0, 10), single_setting]
+
+        self.assertEqual({'exposure': [single_setting]}, self.camera.overridden_settings())
+        self.storage.stored.assert_not_called()
+
+    def test_an_error_after_storing_does_not_raise(self):
+        self.storage.scripts.side_effect = ApiserviceTimeoutError('no answer')
+
+        result = self.camera.store_settings()
+
+        self.script.commit.assert_called_once()
+        self.assertEqual(self.deck_values, result.values)
+        self.assertIsNone(result.overridden)
 
     def test_a_failed_commit_raises(self):
         self.script.commit.side_effect = EndpointError(ApiserviceErrorCode.COMMAND_REJECTED, 'storage full')

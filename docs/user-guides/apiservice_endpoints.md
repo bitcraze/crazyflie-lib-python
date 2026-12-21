@@ -4,7 +4,7 @@ page_id: apiservice_endpoints
 ---
 
 Some devices on a Crazyflie, such as the WiFi Camera Deck, have settings and commands of their own. They serve them
-through the API Service protocol (`bitcraze.api`), and the Crazyflie makes them available on CRTP port 10, the
+through the API Service protocol (`api`), and the Crazyflie makes them available on CRTP port 10, the
 API Service bridge. Each such device is an *API Service endpoint*, named by a path such as `deck:bcCam`. Inside an endpoint,
 values are named by paths too, such as `camera.jpeg_quality`.
 
@@ -57,7 +57,7 @@ The calls block and raise an exception on failure, with a timeout on every call.
 |--------|-------------|
 | `endpoints(timeout=None)` | The list of `ApiserviceEndpoint` of this connection. |
 | `endpoint(path, timeout=None)` | The endpoint with this path, for example `'deck:bcCam'`. Raises `UnknownEndpointError`. |
-| `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'bitcraze.wifi@0.1'`. See [Contracts](#contracts). |
+| `contract(contract, timeout=None)` | The `ContractBinding` of the one endpoint and namespace that serves a contract, for example `'wifi@1.0'`. See [Contracts](#contracts). |
 | `find_contracts(contract, timeout=None)` | Every `ContractBinding` that serves a contract, on every endpoint. |
 | `contracts(timeout=None)` | A `ContractBinding` for every contract of every endpoint. `ApiserviceEndpoint.contracts()` returns `Contract` objects instead. |
 | `refresh_contracts()` | Forget the contracts read on this connection, so that the next search reads them again. |
@@ -148,19 +148,19 @@ cam.set_notify(True)
 ## Contracts
 
 The paths of an endpoint are grouped in namespaces, such as `wifi` or `stream`. A namespace can implement a
-*contract*: a versioned definition, such as `bitcraze.wifi` 0.1, that says which paths it has and what they
+*contract*: a versioned definition, such as `wifi` 1.0, that says which paths it has and what they
 mean. Each endpoint lists its contracts in its `meta` namespace. A script that asks for a contract, rather than
 for an endpoint and a namespace, works with any device that implements it:
 
 ```python
-wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+wifi = scf.cf.apiservice.contract('wifi@1.0')
 print(wifi.get('state'))           # reads wifi.state on the endpoint that serves the contract
 wifi.set('ssid', b'lab')
 wifi.cmd('connect')
 ```
 
 * A contract is written `id@major.minor`, or `id@major` for minor 0. An endpoint serves it with a contract that
-  has the same ID and the same major, and a minor at least the one asked for: `bitcraze.wifi@1.0` is served by 1.0 and
+  has the same ID and the same major, and a minor at least the one asked for: `wifi@1.0` is served by 1.0 and
   1.2, not by 2.0. A major 0 is a contract still in development, and serves only its exact minor.
 * `contract()` returns a `ContractBinding`. Its `get()`, `get_typed()`, `set()` and `cmd()` are those of the endpoint,
   with paths relative to the namespace. `endpoint`, `namespace`, `contract_id` and `version` say where the contract
@@ -178,7 +178,7 @@ wifi.cmd('connect')
 
 ### Trusted-write contracts
 
-Some contracts, such as `bitcraze.wifi` and `bitcraze.network`, are *trusted-write*: `Contract.trusted_write` and
+Some contracts, such as `wifi` and `network`, are *trusted-write*: `Contract.trusted_write` and
 `ContractBinding.trusted_write` are `True`. The Crazyflie then serves their `set()` and `cmd()` requests only when they
 come over USB. Over the radio it refuses them with `TrustedLinkRequiredError` (the error code `ACCESS_DENIED`), and the
 request never reaches the device. Reading with `get()` works over any link. This keeps, for example, the WiFi
@@ -360,7 +360,7 @@ A target is an `ApiserviceEndpoint` or an endpoint path such as `'deck:bcCam'`; 
 |--------|-------------|
 | `stored(endpoint, name='')` | A new recorder, the same as `stored()` above. |
 | `scripts(timeout=None)` | The stored scripts, in run order, as `ScriptInfo(target, name, crc, size)`. `size` and `crc` are those of the steps as `read()` gets them, secret values masked. The list is read in pages by index, so a write by another client meanwhile can skip or repeat an entry. |
-| `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. From `bitcraze.storage` 0.2 the script is read in pages, each with the CRC of the whole script; when the script is rewritten between two pages, it is read again, once. |
+| `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. From `storage` 0.2 the script is read in pages, each with the CRC of the whole script; when the script is rewritten between two pages, it is read again, once. |
 | `delete(target, name='', timeout=None)` | Delete a script. Deleting a script that does not exist is not an error. Works whether or not the target is online, so a path deletes the scripts of a deck that is no longer attached. After a timeout, whether the script was deleted is unknown: check with `scripts()`. |
 | `run(target, name='', timeout=None)` | Run one script now. Returns `RunResults`. Raises `ScriptNotFoundError` when the script is not stored. |
 | `run_all(timeout=None)` | Run every script now, in run order. Returns `RunResults`. A script written by another client during the run may be missing from it. |
@@ -408,7 +408,7 @@ own subclass of `EndpointError`, with the same `code` and `detail`:
   Lighthouse data, which its budget does not count, and a write needs room for the old and the new script together
   until it replaces the old one. So this can happen while `free()` still shows room. Deleting scripts or persistent
   parameters makes room.
-* `WriteSessionLostError` (detail `no write session`), bitcraze.storage 0.2: the store ended the write session of a
+* `WriteSessionLostError` (detail `no write session`), storage 0.2: the store ended the write session of a
   large script before its commit. It ends a session that got no request for 10 s (a firmware Kconfig option), and a
   reformat or a restart of the Crazyflie ends it too, for example an STM32 reset while the radio link stays up.
   Nothing of the session was written, so the store holds what it held before, unless a reformat cleared it.
@@ -529,8 +529,8 @@ password. After `connect()` the deck keeps rejoining the network if it is lost, 
 raises.
 
 `cf.wifi` finds the deck the first time it is used on a connection: the one endpoint that serves the contract
-`cflib.crazyflie.wifi.WIFI_CONTRACT` (`bitcraze.wifi@0.1`), see [Contracts](#contracts). The address of the deck
-comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`bitcraze.network@0.1`) on the same endpoint. Both contracts are
+`cflib.crazyflie.wifi.WIFI_CONTRACT` (`wifi@1.0`), see [Contracts](#contracts). The address of the deck
+comes from `cflib.crazyflie.wifi.NETWORK_CONTRACT` (`network@1.0`) on the same endpoint. Both contracts are
 trusted-write: `scan()`, `set_credentials()`, `connect()` and `disconnect()` need a USB connection, and raise
 `TrustedLinkRequiredError` over the radio. `state()`, `fail_reason()` and `ip_info()`
 work over any link.
@@ -541,7 +541,7 @@ The errors, in `cflib.crazyflie.wifi`:
 |-----------|------|
 | `WifiConnectError` | The join failed. `.reason` is a `WifiFailReason`: `AP_NOT_FOUND`, `AUTHENTICATION_FAILED` (for example a wrong password), `AP_START_FAILED` or `OTHER`. |
 | `WifiScanError` | The deck reported a failed scan. |
-| `WifiNotAvailableError` | No endpoint, or more than one, serves `bitcraze.wifi@0.1`, or that endpoint does not serve `bitcraze.network@0.1`. |
+| `WifiNotAvailableError` | No endpoint, or more than one, serves `wifi@1.0`, or that endpoint does not serve `network@1.0`. |
 | `TimeoutError` | The scan or the join did not finish in time. |
 
 They derive from `WifiError`, except `TimeoutError`. The errors of `cf.apiservice` are raised as they are, for example
@@ -559,7 +559,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 |-----------|------|
 | `UnknownEndpointError` | The path or ID is not in the catalog. |
 | `EndpointNotReadyError` | The endpoint is not ready. |
-| `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `READ_ONLY`. |
+| `EndpointError` | The endpoint answered with an API Service error: `.code` is a `ApiserviceErrorCode` (or an `int` for an unknown code), `.detail` a text for humans. For example `UNKNOWN_PATH` or `OPERATION_NOT_SUPPORTED`. |
 | `TrustedLinkRequiredError` | The Crazyflie refused a `set()` or `cmd()` under a trusted-write contract because it came over the radio: send it over USB. The request was never applied. An `EndpointError` with the code `ACCESS_DENIED`. See [Trusted-write contracts](#trusted-write-contracts). |
 | `ContractNotFoundError` | No endpoint serves the contract. `.skipped` lists `(endpoint, error)` for the endpoints that could not be read. |
 | `AmbiguousContractError` | Several endpoints or namespaces serve the contract. `.matches` lists their `ContractBinding`s. |
@@ -575,7 +575,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `SettingStoreUnknownError` | API storage: `set(..., stored=True)` set the value, but the store request timed out or the link dropped, so whether it is stored is unknown. In `cflib.crazyflie.apiservice_storage`. |
 | `StoreFullError` | API storage: a script cannot be written because the store has no slot or no bytes left. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `PersistentStorageFullError` | API storage: a script cannot be written because the Crazyflie's persistent storage has no room for it, even if `free()` shows room. A `StoreFullError`. In `cflib.crazyflie.apiservice_storage`. |
-| `StoreVersionError` | API storage: `cf:stm32` does not serve a `bitcraze.storage` version this library speaks. In `cflib.crazyflie.apiservice_storage`. |
+| `StoreVersionError` | API storage: `cf:stm32` does not serve a `storage` version this library speaks. In `cflib.crazyflie.apiservice_storage`. |
 | `TargetOfflineError` | API storage: a script with steps cannot be written because its endpoint is not attached and ready (deletes work offline). An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteSessionLostError` | API storage: the store ended the write session of a large script before its commit: it was idle for 10 s, or the Crazyflie restarted or reformatted its storage. Nothing of the session was written; commit again. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteInterruptedError` | API storage: the write session of a large script timed out or lost its link before its commit was sent. Nothing was written, the old script is kept. The timeout or disconnect error is in `__cause__`. In `cflib.crazyflie.apiservice_storage`. |

@@ -59,8 +59,8 @@ def scan_result(ssid, rssi, channel=6, auth=3, bssid=BSSID, extra=b''):
             extra)
 
 
-WIFI_CONTRACT = Contract('wifi', 'bitcraze.wifi', 0, 1, 1)
-NETWORK_CONTRACT = Contract('network', 'bitcraze.network', 0, 1, 1)
+WIFI_CONTRACT = Contract('wifi', 'wifi', 1, 0, 1)
+NETWORK_CONTRACT = Contract('network', 'network', 1, 0, 1)
 
 
 class FakeEndpoint:
@@ -208,13 +208,13 @@ class EndpointLookupTest(WifiTestBase):
     def test_lookup_is_done_once_per_connection(self):
         self.wifi.state()
         self.wifi.state()
-        self.assertEqual(['bitcraze.wifi@0.1'], self.cf.apiservice.contract_calls)
+        self.assertEqual(['wifi@1.0'], self.cf.apiservice.contract_calls)
         self.cf.disconnected.call('uri')
         self.wifi.state()
         self.assertEqual(2, len(self.cf.apiservice.contract_calls))
 
     def test_paths_are_under_the_namespace_of_the_contract(self):
-        self.endpoint.contracts = [Contract('radio', 'bitcraze.wifi', 0, 1, 1)]
+        self.endpoint.contracts = [Contract('radio', 'wifi', 1, 0, 1)]
         self.endpoint.cmd_handlers['radio.disconnect'] = lambda: None
         self.wifi.disconnect()
         self.assertIn(('cmd', 'radio.disconnect'), self.endpoint.calls)
@@ -224,10 +224,15 @@ class EndpointLookupTest(WifiTestBase):
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
 
-    def test_other_version_is_not_used(self):
-        self.endpoint.contracts = [Contract('wifi', 'bitcraze.wifi', 0, 2, 1)]
+    def test_other_major_is_not_used(self):
+        self.endpoint.contracts = [Contract('wifi', 'wifi', 2, 0, 1), NETWORK_CONTRACT]
         with self.assertRaises(WifiNotAvailableError):
             self.wifi.state()
+
+    def test_newer_minor_is_used(self):
+        self.endpoint.contracts = [Contract('wifi', 'wifi', 1, 1, 1), NETWORK_CONTRACT]
+        self.wifi.state()
+        self.assertIn(('get', 'wifi.state'), self.endpoint.calls)
 
     def test_more_than_one_wifi_endpoint(self):
         self.cf.apiservice.endpoints_list[0].contracts = [WIFI_CONTRACT]
@@ -241,7 +246,7 @@ class EndpointLookupTest(WifiTestBase):
             self.wifi.ip_info()
 
     def test_network_paths_are_under_its_namespace(self):
-        self.endpoint.contracts = [WIFI_CONTRACT, Contract('net0', 'bitcraze.network', 0, 1, 1)]
+        self.endpoint.contracts = [WIFI_CONTRACT, Contract('net0', 'network', 1, 0, 1)]
         for path in ('address', 'prefix_len', 'gateway', 'dns'):
             self.endpoint.values['net0.ipv4.' + path] = self.endpoint.values['network.ipv4.' + path]
         self.wifi.ip_info()

@@ -26,15 +26,15 @@ List the contracts the API Service endpoints serve, and use one.
 
     python3 apiservice_contracts.py
         prints every contract of every endpoint
-    python3 apiservice_contracts.py bitcraze.wifi@0.1 state
+    python3 apiservice_contracts.py wifi@1.0 state
         finds the endpoint and namespace that serve the contract, and reads
         a path relative to that namespace
-    python3 apiservice_contracts.py bitcraze.wifi@0.1 ap_channel 6
+    python3 apiservice_contracts.py wifi@1.0 ap_channel 6
         writes a path
-    python3 apiservice_contracts.py bitcraze.wifi@0.1 connect --cmd
+    python3 apiservice_contracts.py wifi@1.0 connect --cmd
         runs a command
 
-A trusted-write contract, such as bitcraze.wifi, is marked in the list: its
+A trusted-write contract, such as wifi, is marked in the list: its
 writes and commands work over USB only, and raise TrustedLinkRequiredError
 over the radio.
 
@@ -92,7 +92,7 @@ def main():
     parser.add_argument('--type', dest='type_name', choices=[t.name.lower() for t in ValueType],
                         help='wire type of the value to write or of the command argument')
     parser.add_argument('--cmd', action='store_true', help='run PATH as a command, with VALUE as its argument')
-    parser.add_argument('contract', nargs='?', help='contract, for example bitcraze.wifi@0.1')
+    parser.add_argument('contract', nargs='?', help='contract, for example wifi@1.0')
     parser.add_argument('path', nargs='?', help='path relative to the contract namespace, for example state')
     parser.add_argument('value', nargs='?', help='value to write, or command argument')
     args = parser.parse_args()
@@ -112,7 +112,7 @@ def main():
             else:
                 use_contract(apiservice, args.contract, args.path, args.value, args.type_name, args.cmd)
         except TrustedLinkRequiredError as e:
-            print(f'{e} (bitcraze.api error ACCESS_DENIED)')
+            print(f'{e} (API Service error ACCESS_DENIED)')
         except ContractNotFoundError as e:
             print(e)
             for endpoint, error in e.skipped:

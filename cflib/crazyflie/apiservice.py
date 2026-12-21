@@ -25,7 +25,7 @@
 API Service endpoints (cf.apiservice), carried by the API Service bridge on CRTP port 10.
 
 An API Service endpoint is a device, such as a deck, that serves the
-bitcraze.api request/response protocol. The Crazyflie lists its endpoints
+API Service request/response protocol. The Crazyflie lists its endpoints
 in a catalog and tunnels API Service requests to them.
 
     with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
@@ -45,7 +45,7 @@ versioned and mounted at a namespace. contract() finds the endpoint and
 namespace that serve a contract and returns a ContractBinding, whose paths are
 relative to that namespace:
 
-    wifi = scf.cf.apiservice.contract('bitcraze.wifi@0.1')
+    wifi = scf.cf.apiservice.contract('wifi@1.0')
     wifi.set('ssid', b'lab')
     wifi.cmd('connect')
 
@@ -526,7 +526,7 @@ class ApiserviceEndpoint:
     def find_contracts(self, contract, timeout=None):
         """Bindings of every namespace of this endpoint that serves the contract.
 
-        contract is 'id@major.minor', for example 'bitcraze.wifi@1.0'. See
+        contract is 'id@major.minor', for example 'wifi@1.0'. See
         Contract.satisfies() for the version rule.
         """
         spec = parse_contract_spec(contract)
@@ -728,7 +728,7 @@ class Apiservice:
     def find_contracts(self, contract, timeout=None):
         """Bindings of every endpoint and namespace that serves the contract.
 
-        contract is 'id@major.minor', for example 'bitcraze.wifi@1.0'. A
+        contract is 'id@major.minor', for example 'wifi@1.0'. A
         served contract matches with the same ID and major and a minor at
         least the requested one; a major 0 matches only its exact minor.
         Endpoints whose contracts cannot be read are skipped, with a warning

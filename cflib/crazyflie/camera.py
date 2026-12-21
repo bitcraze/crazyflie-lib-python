@@ -886,7 +886,7 @@ class Camera:
         stored as the default script for CAMERA_CONTRACT, replacing the one
         stored before, in the order of writable_settings() and without the
         manual values whose auto mode is on (AUTO_CONTROLLED). The Crazyflie
-        needs bitcraze.storage 0.3 (StoreVersionError otherwise).
+        needs storage 0.3 (StoreVersionError otherwise).
 
         Other scripts that set camera settings are then deleted, so that the
         settings are kept in one place, or reported: see StoredSettings.

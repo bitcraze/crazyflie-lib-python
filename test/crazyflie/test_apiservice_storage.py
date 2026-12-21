@@ -96,9 +96,9 @@ STEP_AUTO_EXPOSURE = bytes.fromhex('1a020014' + b'camera.auto_exposure'.hex() + 
 STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001')
 
 
-CONTRACTS_0_1 = [('storage', 'bitcraze.storage', 0, 1)]
-CONTRACTS_0_2 = [('storage', 'bitcraze.storage', 0, 2)]
-CONTRACTS_0_3 = [('storage', 'bitcraze.storage', 0, 3)]
+CONTRACTS_0_1 = [('storage', 'storage', 0, 1)]
+CONTRACTS_0_2 = [('storage', 'storage', 0, 2)]
+CONTRACTS_0_3 = [('storage', 'storage', 0, 3)]
 
 
 def contract_entry(namespace, contract_id, major, minor, flags=0):
@@ -1728,8 +1728,8 @@ class StoreVersionTest(StorageTestBase):
 
     def test_unknown_minor_of_major_0_is_refused(self):
         # A major 0 contract matches only its exact minor
-        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 0, 4))
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.4.*speaks 0.3 and 0.2 and 0.1'):
+        self.store.contracts = self._contracts(('storage', 'storage', 0, 4))
+        with self.assertRaisesRegex(StoreVersionError, 'storage 0.4.*speaks 0.3 and 0.2 and 0.1'):
             self.sut.storage.scripts()
 
     def test_other_major_is_refused(self):
@@ -1737,7 +1737,7 @@ class StoreVersionTest(StorageTestBase):
         self.store.contracts = self._contracts(('storage', 'storage', 1, 0))
 
         # Test
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*speaks 0.3 and 0.2 and 0.1') as cm:
+        with self.assertRaisesRegex(StoreVersionError, 'storage 1.0.*speaks 0.3 and 0.2 and 0.1') as cm:
             self.sut.storage.scripts()
 
         # Assert: refused before any storage request
@@ -1800,9 +1800,9 @@ class ReconnectTest(StorageTestBase):
 
 
 class ContractTargetTest(StorageTestBase):
-    """Scripts with contract targets (bitcraze.storage 0.3)"""
+    """Scripts with contract targets (storage 0.3)"""
 
-    WIFI = ContractTarget('bitcraze.wifi', 1, 0)
+    WIFI = ContractTarget('wifi', 1, 0)
     CAMERA = ContractTarget('bcCam.camera', 1, 0)
 
     def setUp(self):
@@ -1907,7 +1907,7 @@ class ContractTargetTest(StorageTestBase):
         script.set('exposure', 400, ValueType.U16)
 
         # Test and assert
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.2, which cannot store a script for '
+        with self.assertRaisesRegex(StoreVersionError, 'storage 0.2, which cannot store a script for '
                                                        'contract bcCam.camera@1.0'):
             script.commit()
         self.assertNotIn((self.CAMERA, ''), self.store.scripts)

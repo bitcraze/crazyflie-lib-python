@@ -503,7 +503,7 @@ STEP_SECRET = 0x01
 STORE_ENDPOINT_PATH = 'cf:stm32'
 # Longest endpoint path a script ID can hold
 MAX_TARGET_PATH = 27
-# Longest contract ID of a contract target, in bytes (bitcraze.storage 0.3)
+# Longest contract ID of a contract target, in bytes (storage 0.3)
 MAX_TARGET_CONTRACT_ID = 24
 # Longest script name, in bytes, for new scripts. A validation limit, not a
 # wire one: script IDs from the store are decoded whatever their name length.
@@ -562,7 +562,7 @@ class ContractTarget(NamedTuple):
 
     The store sends the script to an endpoint that serves contract_id at the
     same major and at least this minor, with the namespace it mounts the
-    contract at before each step's path. Written with bitcraze.storage 0.3.
+    contract at before each step's path. Written with storage 0.3.
     """
     contract_id: str
     major: int

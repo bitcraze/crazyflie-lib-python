@@ -40,7 +40,7 @@ camera settings.
 
 A file names the version of the camera contract it was written for, and is
 only imported to a deck with a matching version. Storing needs a Crazyflie
-firmware with bitcraze.storage 0.3.
+firmware with storage 0.3.
 
 The URI comes from --uri, or the CFLIB_URI environment variable.
 """

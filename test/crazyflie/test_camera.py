@@ -563,7 +563,7 @@ class SettingsFileTest(CameraTestBase):
             'not a dict': io.StringIO('- 1'),
             'other type': settings_file({}, file_type='persistent_param_state'),
             'bad contract': settings_file({}, contract='bcCam.camera'),
-            'other contract': settings_file({}, contract='bitcraze.wifi@0.1'),
+            'other contract': settings_file({}, contract='wifi@0.1'),
             'newer minor': settings_file({}, contract='bcCam.camera@1.1'),
             'other major': settings_file({}, contract='bcCam.camera@2.0'),
             'no settings': settings_file(None),
@@ -683,7 +683,7 @@ class StoreSettingsTest(CameraTestBase):
         single_setting = info('deck:bcCam', 'camera.exposure')
         mixed = info('deck:bcCam', 'mixed')
         wifi = info('deck:bcCam', 'wifi')
-        wifi_contract = info(ContractTarget('bitcraze.wifi', 0, 1), '')
+        wifi_contract = info(ContractTarget('wifi', 0, 1), '')
         other_deck = info('deck:other', '')
         self.storage.scripts.return_value = [single_setting, mixed, wifi, other_deck, ours, other_part,
                                              other_version, wifi_contract]
@@ -708,7 +708,7 @@ class StoreSettingsTest(CameraTestBase):
     def test_unstore_deletes_every_camera_contract_script(self):
         camera_scripts = [ScriptInfo(self.OURS, '', 0, 10), ScriptInfo(self.OURS, '1', 0, 10)]
         self.storage.scripts.return_value = camera_scripts + [
-            ScriptInfo('deck:bcCam', 'camera.exposure', 0, 10), ScriptInfo(ContractTarget('bitcraze.wifi', 0, 1), '',
+            ScriptInfo('deck:bcCam', 'camera.exposure', 0, 10), ScriptInfo(ContractTarget('wifi', 0, 1), '',
                                                                            0, 10)]
         self.remove_deck()
 

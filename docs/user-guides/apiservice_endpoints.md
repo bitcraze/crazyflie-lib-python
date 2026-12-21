@@ -194,7 +194,7 @@ A deck forgets its settings when it powers down. *API storage* keeps them in the
 scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
-of a connection checks that `cf:stm32` serves `bitcraze.storage` 0.1, 0.2 or 0.3 (the versions in `STORE_VERSIONS`), under
+of a connection checks that `cf:stm32` serves `storage` 0.1, 0.2 or 0.3 (the versions in `STORE_VERSIONS`), under
 the namespace `storage`, and raises `StoreVersionError` otherwise: another version needs a newer cflib.
 
 ### Recording a script
@@ -260,7 +260,7 @@ settings (below), they would run in the right order only because `camera.auto_ex
 Sizes are checked as each step is recorded, so a step that does not fit raises `MessageTooLargeError` at the line
 that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the WiFi Camera
 Deck), and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
-limits depend on the version of `bitcraze.storage` that the firmware serves (`cf.apiservice.storage.version`, read
+limits depend on the version of `storage` that the firmware serves (`cf.apiservice.storage.version`, read
 by the first storage call of a connection):
 
 * **0.2 and later**: `max_script` is 1024 bytes of steps by default, and a script has at most `max_steps` steps
@@ -446,7 +446,7 @@ an empty store.
 
 ### Scripts for a contract
 
-From `bitcraze.storage` 0.3, a script can target a *contract* rather than one endpoint. Record it with a
+From `storage` 0.3, a script can target a *contract* rather than one endpoint. Record it with a
 `ContractBinding`, such as `cf.camera.binding()`, in place of the endpoint. Its paths are then relative to the
 contract:
 

@@ -144,7 +144,7 @@ _MAX_WRITE_REQUEST = _WRITE_OVERHEAD + 0xff
 # reads it back in pages (storage.read with a first step index), and gives
 # storage.max_steps
 _STREAM_MINOR = 2
-# The minor of bitcraze.storage that stores scripts for contract targets
+# The minor of storage that stores scripts for contract targets
 _CONTRACT_TARGET_MINOR = 3
 
 # Bytes of a storage.write_chunk request around its steps: 24 around the
@@ -516,7 +516,7 @@ class StoredScript:
     ContractBinding, such as cf.camera.binding(), for a script of its
     contract. It cannot be cf:stm32, the store itself (ValueError).
 
-    A script for a contract (bitcraze.storage 0.3) records paths relative to
+    A script for a contract (storage 0.3) records paths relative to
     the contract, such as 'exposure' for bcCam.camera. The Crazyflie sends it
     to whichever endpoint serves the contract at a matching version: the same
     major and at least the minor of ContractBinding.spec. Each step is sent

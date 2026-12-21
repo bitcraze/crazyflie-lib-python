@@ -424,28 +424,28 @@ class ContractTest(unittest.TestCase):
 
     def test_golden(self):
         # Entry 0 of cf:stm32, as the firmware docs give it
-        data = bytes.fromhex('07') + b'storage' + bytes.fromhex('10') + b'bitcraze.storage' + bytes.fromhex('000200')
+        data = bytes.fromhex('07') + b'storage' + bytes.fromhex('07') + b'storage' + bytes.fromhex('000200')
 
         # Test
         actual = decode_contract(data)
 
         # Assert
-        self.assertEqual(Contract('storage', 'bitcraze.storage', 0, 2, 0), actual)
+        self.assertEqual(Contract('storage', 'storage', 0, 2, 0), actual)
         self.assertFalse(actual.trusted_write)
 
     def test_trusted_write(self):
-        actual = decode_contract(contract_entry('wifi', 'bitcraze.wifi', 0, 1, 0x01))
-        self.assertEqual(Contract('wifi', 'bitcraze.wifi', 0, 1, 0x01), actual)
+        actual = decode_contract(contract_entry('wifi', 'wifi', 0, 1, 0x01))
+        self.assertEqual(Contract('wifi', 'wifi', 0, 1, 0x01), actual)
         self.assertTrue(actual.trusted_write)
-        self.assertEqual('bitcraze.wifi@0.1 at wifi (trusted-write)', str(actual))
+        self.assertEqual('wifi@0.1 at wifi (trusted-write)', str(actual))
 
     def test_reserved_flag_bits_are_kept(self):
-        actual = decode_contract(contract_entry('wifi', 'bitcraze.wifi', 0, 1, 0xff))
+        actual = decode_contract(contract_entry('wifi', 'wifi', 0, 1, 0xff))
         self.assertEqual(0xff, actual.flags)
         self.assertTrue(actual.trusted_write)
 
     def test_malformed_entries(self):
-        good = contract_entry('wifi', 'bitcraze.wifi', 1, 0)
+        good = contract_entry('wifi', 'wifi', 1, 0)
         cases = {
             'empty': b'',
             'trailing bytes': good + b'\x00',
@@ -453,9 +453,9 @@ class ContractTest(unittest.TestCase):
             'version cut': good[:-2],
             'empty namespace': b'\x00' + good[5:],
             'empty contract ID': b'\x04wifi\x00\x01\x00\x00',
-            'namespace with a dot': contract_entry('wi.fi', 'bitcraze.wifi', 1, 0),
-            'namespace starting with _': contract_entry('_wifi', 'bitcraze.wifi', 1, 0),
-            'contract ID with an empty segment': contract_entry('wifi', 'bitcraze..wifi', 1, 0),
+            'namespace with a dot': contract_entry('wi.fi', 'wifi', 1, 0),
+            'namespace starting with _': contract_entry('_wifi', 'wifi', 1, 0),
+            'contract ID with an empty segment': contract_entry('wifi', 'wi..fi', 1, 0),
             'namespace not ASCII': b'\x02\xc3\xa9\x01a\x01\x00\x00',
             'namespace past the end': b'\x09wifi',
         }
@@ -468,18 +468,18 @@ class ContractTest(unittest.TestCase):
 class ContractSpecTest(unittest.TestCase):
 
     def test_parse(self):
-        self.assertEqual(ContractSpec('bitcraze.wifi', 1, 0), parse_contract_spec('bitcraze.wifi@1.0'))
-        self.assertEqual(ContractSpec('bitcraze.wifi', 2, 0), parse_contract_spec('bitcraze.wifi@2'))
+        self.assertEqual(ContractSpec('wifi', 1, 0), parse_contract_spec('wifi@1.0'))
+        self.assertEqual(ContractSpec('wifi', 2, 0), parse_contract_spec('wifi@2'))
         self.assertEqual(ContractSpec('wifi', 0, 12), parse_contract_spec('wifi@0.12'))
-        self.assertEqual('bitcraze.wifi@1.3', str(parse_contract_spec('bitcraze.wifi@1.3')))
+        self.assertEqual('wifi@1.3', str(parse_contract_spec('wifi@1.3')))
 
     def test_spec_is_returned_as_is(self):
         spec = ContractSpec('a', 1, 0)
         self.assertIs(spec, parse_contract_spec(spec))
 
     def test_invalid(self):
-        for text in ['bitcraze.wifi', 'bitcraze.wifi@', '@1.0', 'bitcraze.wifi@1.0.0', 'bitcraze.wifi@v1',
-                     'bitcraze wifi@1.0', 'bitcraze.wifi@256.0', 'bitcraze.wifi@1.256']:
+        for text in ['wifi', 'wifi@', '@1.0', 'wifi@1.0.0', 'wifi@v1',
+                     'bitcraze wifi@1.0', 'wifi@256.0', 'wifi@1.256']:
             with self.subTest(text):
                 with self.assertRaises(ValueError):
                     parse_contract_spec(text)
@@ -489,14 +489,14 @@ class ContractSpecTest(unittest.TestCase):
     def test_match_rule(self):
         cases = [
             # contract, requested, matches
-            (('bitcraze.wifi', 1, 0), 'bitcraze.wifi@1.0', True),
-            (('bitcraze.wifi', 1, 3), 'bitcraze.wifi@1.2', True),
-            (('bitcraze.wifi', 1, 1), 'bitcraze.wifi@1.2', False),
-            (('bitcraze.wifi', 2, 0), 'bitcraze.wifi@1.0', False),
-            (('bitcraze.wifi', 1, 0), 'bitcraze.wifi@2.0', False),
-            (('bitcraze.wifi', 0, 2), 'bitcraze.wifi@0.2', True),
-            (('bitcraze.wifi', 0, 3), 'bitcraze.wifi@0.2', False),
-            (('bitcraze.wifi2', 1, 0), 'bitcraze.wifi@1.0', False),
+            (('wifi', 1, 0), 'wifi@1.0', True),
+            (('wifi', 1, 3), 'wifi@1.2', True),
+            (('wifi', 1, 1), 'wifi@1.2', False),
+            (('wifi', 2, 0), 'wifi@1.0', False),
+            (('wifi', 1, 0), 'wifi@2.0', False),
+            (('wifi', 0, 2), 'wifi@0.2', True),
+            (('wifi', 0, 3), 'wifi@0.2', False),
+            (('wifi2', 1, 0), 'wifi@1.0', False),
         ]
         for (contract_id, major, minor), requested, expected in cases:
             with self.subTest(contract=(contract_id, major, minor), requested=requested):

@@ -26,7 +26,7 @@ API storage (cf.apiservice.storage): scripts of SET and CMD steps that the
 Crazyflie keeps in its EEPROM and replays to an endpoint each time that
 endpoint comes up, for example the Camera Deck settings after a power cycle.
 
-The store is the endpoint cf:stm32 (contract bitcraze.storage). A script is
+The store is the endpoint cf:stm32 (contract storage). A script is
 recorded on the client with stored(), then written by commit():
 
     cam = scf.cf.apiservice.endpoint('deck:bcCam')
@@ -41,7 +41,7 @@ a context manager, stored() commits when the block ends and writes nothing
 if the block raises.
 
 A script that fits one storage.write request is written with it. From
-bitcraze.storage 0.2, a larger script, up to storage.max_script (1 KB by
+storage 0.2, a larger script, up to storage.max_script (1 KB by
 default), is written in a session of several requests: write_begin, chunks
 of whole steps, and write_commit, which replaces the old script only once
 every chunk is in. It is read back in pages of whole steps. The public API is
@@ -100,7 +100,7 @@ __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'Con
 # versions it speaks, newest first. A major 0 contract matches only its exact
 # minor (see Contract.satisfies()), so a newer minor needs a newer cflib.
 STORE_ENDPOINT = STORE_ENDPOINT_PATH
-STORE_CONTRACT = 'bitcraze.storage'
+STORE_CONTRACT = 'storage'
 STORE_NAMESPACE = 'storage'
 STORE_MAJOR = 0
 STORE_VERSIONS = ((STORE_MAJOR, 2), (STORE_MAJOR, 1))
@@ -137,7 +137,7 @@ NO_ENDPOINT = 0xff
 _WRITE_OVERHEAD = len(build_cmd(0, 'storage.write', b''))
 _MAX_WRITE_REQUEST = _WRITE_OVERHEAD + 0xff
 
-# Minor version of bitcraze.storage from which the store takes a script in
+# Minor version of storage from which the store takes a script in
 # several requests (write_begin, write_chunk, write_commit, write_abort),
 # reads it back in pages (storage.read with a first step index), and gives
 # storage.max_steps
@@ -156,7 +156,7 @@ _MAX_CHUNK_REQUEST = _CHUNK_REQUEST_OVERHEAD + 0xff
 _ABORT_TIMEOUT = 1.0
 
 # Interval between two sends of a write that the store answers BUSY, in
-# seconds. From bitcraze.storage 0.2, the store answers BUSY to a
+# seconds. From storage 0.2, the store answers BUSY to a
 # write_begin while another client's write session is open, and to a write
 # or delete of the script being written. A session ends at its commit or
 # abort, or after 10 s without a request (a firmware Kconfig option), so a
@@ -169,7 +169,7 @@ class ScriptNotFoundError(ApiserviceError):
 
 
 class StoreVersionError(ApiserviceError):
-    """cf:stm32 does not serve a bitcraze.storage version this library speaks"""
+    """cf:stm32 does not serve a storage version this library speaks"""
 
 
 class SettingNotStoredError(ApiserviceError):
@@ -255,7 +255,7 @@ class PersistentStorageFullError(StoreFullError):
 class WriteSessionLostError(EndpointError):
     """The store ended a write session before its commit (detail 'no write session').
 
-    From bitcraze.storage 0.2, a script too large for one storage.write is
+    From storage 0.2, a script too large for one storage.write is
     written in a session of several requests. The store ends the session
     when it gets no request of it for a while (10 s by default, a firmware
     Kconfig option), when its storage is reformatted, or when the Crazyflie
@@ -270,7 +270,7 @@ class WriteSessionLostError(EndpointError):
 class WriteInterruptedError(ApiserviceError):
     """A write session timed out or lost its link before its commit was sent.
 
-    From bitcraze.storage 0.2, a script too large for one storage.write is
+    From storage 0.2, a script too large for one storage.write is
     written in a session of several requests, and only the last one, the
     commit, replaces the stored script. When a request before it times out,
     or the link drops, the commit is never sent, so nothing was written: the
@@ -284,7 +284,7 @@ class WriteInterruptedError(ApiserviceError):
 class _Limits(NamedTuple):
     """Size limits of the store, read once per connection.
 
-    max_write is the largest storage.write request. With bitcraze.storage
+    max_write is the largest storage.write request. With storage
     0.2, max_steps is the most steps of one script and max_chunk the largest
     storage.write_chunk request; both are None with 0.1, which takes a script
     in one storage.write only. version is the (major, minor) of the store
@@ -504,12 +504,12 @@ class StoredScript:
 
     The first recorded step reads the size limits, once: the target
     endpoint's max_request (GET_STATUS), storage.max_script from cf:stm32
-    (and storage.max_steps from bitcraze.storage 0.2), and the largest
+    (and storage.max_steps from storage 0.2), and the largest
     request to cf:stm32, from the bridge's max_message and cf:stm32's
     max_request. A step that does not fit raises MessageTooLargeError and is
     not recorded.
 
-    With bitcraze.storage 0.2, a script can take up to storage.max_script
+    With storage 0.2, a script can take up to storage.max_script
     bytes of steps (1 KB by default) and storage.max_steps steps (40 by
     default); one step must fit a storage.write_chunk request (at most 229
     bytes with 256-byte messages). With 0.1, the whole script must fit one
@@ -568,7 +568,7 @@ class StoredScript:
         """Write the script to the store, replacing it.
 
         A script that fits one storage.write request is written with it. A
-        larger one (bitcraze.storage 0.2) is written in a session of several
+        larger one (storage 0.2) is written in a session of several
         requests, and replaces the old script only at its last request, the
         commit, so the old script stays stored and replayed until then. A
         session that fails is aborted. It raises WriteSessionLostError when
@@ -583,7 +583,7 @@ class StoredScript:
         attached and up, and StoreFullError when the store has no room for
         it (PersistentStorageFullError when the persistent storage has
         none). Nothing is written then: a write that fails keeps the old
-        script (with bitcraze.storage 0.1 firmware, a failed replace by a
+        script (with storage 0.1 firmware, a failed replace by a
         script of another size can lose it). Committing no steps deletes the
         script, whether or not the target is online. After a timeout or a
         dropped link on the request that writes the script, whether it was
@@ -691,7 +691,7 @@ class Storage:
     EndpointError, for example COMMAND_REJECTED 'storage full'. Without a
     cf:stm32 endpoint, UnknownEndpointError is raised. The first request of a
     connection reads the contracts of cf:stm32, and raises
-    StoreVersionError unless it serves bitcraze.storage in one of
+    StoreVersionError unless it serves storage in one of
     STORE_VERSIONS. version is then the (major, minor) it serves.
 
     timeout=None means DEFAULT_STORE_TIMEOUT, DEFAULT_RUN_TIMEOUT for runs:
@@ -753,7 +753,7 @@ class Storage:
 
         Secret values come back as None. The CRC of the answer is checked
         against the steps (UnexpectedResponseError on mismatch). With
-        bitcraze.storage 0.2 the script is read in pages of whole steps, each
+        storage 0.2 the script is read in pages of whole steps, each
         answer with the CRC of the whole script: when the script is rewritten
         between two pages, it is read again once.
         """
@@ -870,7 +870,7 @@ class Storage:
         needs room there for the old and the new script together until it
         replaces the old one: a write can therefore raise
         PersistentStorageFullError while free() still shows room. With
-        bitcraze.storage 0.2, a script being written in a session counts with
+        storage 0.2, a script being written in a session counts with
         its new size from the start of the session.
         """
         deadline = self._deadline(timeout)
@@ -981,7 +981,7 @@ class Storage:
         return self._store_version(deadline)[0]
 
     def _store_version(self, deadline):
-        """(cf:stm32 endpoint, (major, minor) of bitcraze.storage it serves), checked once per connection"""
+        """(cf:stm32 endpoint, (major, minor) of storage it serves), checked once per connection"""
         store = self._apiservice.endpoint(STORE_ENDPOINT, self._remaining(deadline))
         checked = self._checked
         if checked is None or checked[0] is not store._session:

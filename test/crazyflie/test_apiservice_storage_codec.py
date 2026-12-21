@@ -110,14 +110,14 @@ class ScriptIdTest(unittest.TestCase):
 
     def test_contract_target(self):
         # Fixture: [0x01, id_len, contract_id, major, minor, name_len, name]
-        data = b'\x01\x0dbitcraze.wifi\x01\x00\x04home'
+        data = b'\x01\x04wifi\x01\x00\x04home'
 
         # Test
         target, name, end = decode_script_id(data)
 
         # Assert
-        self.assertEqual((ContractTarget('bitcraze.wifi', 1, 0), 'home', len(data)), (target, name, end))
-        self.assertEqual('contract bitcraze.wifi@1.0', str(target))
+        self.assertEqual((ContractTarget('wifi', 1, 0), 'home', len(data)), (target, name, end))
+        self.assertEqual('contract wifi@1.0', str(target))
         self.assertEqual(data, script_id_of(target, name))
         self.assertEqual(DEFAULT_ID, script_id_of('deck:bcCam', ''))
 

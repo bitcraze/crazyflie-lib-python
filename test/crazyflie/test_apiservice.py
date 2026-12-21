@@ -1328,8 +1328,8 @@ class ContractTest(ApiserviceTestBase):
     def setUp(self):
         super().setUp()
         self.fw.contracts[0] = []
-        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2, 0x01), ('stream', 'bitcraze.mjpeg', 0, 1)]
-        self.fw.contracts[2] = [('radio', 'bitcraze.radio', 1, 0)]
+        self.fw.contracts[1] = [('wifi', 'wifi', 1, 2, 0x01), ('stream', 'mjpeg', 0, 1)]
+        self.fw.contracts[2] = [('radio', 'radio', 1, 0)]
         self.fw.values[(1, 'wifi.ssid')] = encode_value('lab')
 
     def contract_requests(self, endpoint_id):
@@ -1347,28 +1347,28 @@ class ContractTest(ApiserviceTestBase):
         actual = self.cam().contracts()
 
         # Assert
-        self.assertEqual([Contract('wifi', 'bitcraze.wifi', 1, 2, 0x01),
-                          Contract('stream', 'bitcraze.mjpeg', 0, 1, 0)], actual)
+        self.assertEqual([Contract('wifi', 'wifi', 1, 2, 0x01),
+                          Contract('stream', 'mjpeg', 0, 1, 0)], actual)
         self.assertTrue(actual[0].trusted_write)
         self.assertFalse(actual[1].trusted_write)
         self.assertEqual([(0x01, 'meta.contract_count', None), (0x03, 'meta.contract', 0),
                           (0x03, 'meta.contract', 1)], self.contract_requests(1))
 
     def test_unknown_flag_bits_are_kept(self):
-        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2, 0xfe)]
+        self.fw.contracts[1] = [('wifi', 'wifi', 1, 2, 0xfe)]
         contract = self.cam().contracts()[0]
         self.assertEqual(0xfe, contract.flags)
         self.assertFalse(contract.trusted_write)
 
     def test_contracts_are_read_once_per_connection(self):
         # Fixture
-        self.sut.contract('bitcraze.wifi@1.0')
-        self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
+        self.sut.contract('wifi@1.0')
+        self.fw.contracts[1] = [('net', 'wifi', 1, 2)]
 
         # Test
-        cached = self.sut.contract('bitcraze.wifi@1.0')
+        cached = self.sut.contract('wifi@1.0')
         self.cam().refresh_contracts()
-        refreshed = self.sut.contract('bitcraze.wifi@1.0')
+        refreshed = self.sut.contract('wifi@1.0')
 
         # Assert
         self.assertEqual('wifi', cached.namespace)
@@ -1378,23 +1378,23 @@ class ContractTest(ApiserviceTestBase):
     def test_refresh_contracts_of_every_endpoint(self):
         # Fixture
         self.sut.contracts()
-        self.fw.contracts[2] = [('wlan', 'bitcraze.wifi', 1, 4)]
+        self.fw.contracts[2] = [('wlan', 'wifi', 1, 4)]
 
         # Test
         self.sut.refresh_contracts()
 
         # Assert
         with self.assertRaises(AmbiguousContractError):
-            self.sut.contract('bitcraze.wifi@1.0')
+            self.sut.contract('wifi@1.0')
 
     def test_contracts_are_read_again_after_a_reconnect(self):
         # Fixture
-        self.sut.contract('bitcraze.wifi@1.0')
-        self.fw.contracts[1] = [('net', 'bitcraze.wifi', 1, 2)]
+        self.sut.contract('wifi@1.0')
+        self.fw.contracts[1] = [('net', 'wifi', 1, 2)]
 
         # Test
         self.sut._disconnected()
-        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        wifi = self.sut.contract('wifi@1.0')
 
         # Assert
         self.assertEqual('net', wifi.namespace)
@@ -1419,18 +1419,18 @@ class ContractTest(ApiserviceTestBase):
             self.cam().contracts()
 
     def test_malformed_entry(self):
-        self.fw.contracts[1] = [('wi.fi', 'bitcraze.wifi', 1, 2)]
+        self.fw.contracts[1] = [('wi.fi', 'wifi', 1, 2)]
         with self.assertRaises(MalformedValueError):
             self.cam().contracts()
 
     def test_namespace_declared_twice(self):
-        self.fw.contracts[1] = [('wifi', 'bitcraze.wifi', 1, 2), ('wifi', 'bitcraze.net', 1, 0)]
+        self.fw.contracts[1] = [('wifi', 'wifi', 1, 2), ('wifi', 'net', 1, 0)]
         with self.assertRaisesRegex(UnexpectedResponseError, 'twice'):
             self.cam().contracts()
 
     def test_contract_get_set_cmd_use_the_namespace(self):
         # Fixture
-        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        wifi = self.sut.contract('wifi@1.0')
 
         # Test
         ssid = wifi.get('ssid')
@@ -1442,7 +1442,7 @@ class ContractTest(ApiserviceTestBase):
         self.assertIsInstance(wifi, ContractBinding)
         self.assertEqual('deck:bcCam', wifi.endpoint.path)
         self.assertEqual('wifi', wifi.namespace)
-        self.assertEqual('bitcraze.wifi', wifi.contract_id)
+        self.assertEqual('wifi', wifi.contract_id)
         self.assertEqual((1, 2), wifi.version)
         self.assertTrue(wifi.trusted_write)
         self.assertEqual('wifi.ssid', wifi.path('ssid'))
@@ -1456,13 +1456,13 @@ class ContractTest(ApiserviceTestBase):
         # Test
         # Assert
         with self.assertRaises(ContractNotFoundError) as ctx:
-            self.sut.contract('bitcraze.wifi@1.3')
+            self.sut.contract('wifi@1.3')
         self.assertEqual([], ctx.exception.skipped)
 
     def test_major_0_needs_the_exact_minor(self):
-        self.assertEqual('stream', self.sut.contract('bitcraze.mjpeg@0.1').namespace)
+        self.assertEqual('stream', self.sut.contract('mjpeg@0.1').namespace)
         with self.assertRaises(ContractNotFoundError):
-            self.sut.contract('bitcraze.mjpeg@0.0')
+            self.sut.contract('mjpeg@0.0')
 
     def test_unreadable_endpoints_are_skipped_and_listed(self):
         # Fixture
@@ -1471,9 +1471,9 @@ class ContractTest(ApiserviceTestBase):
 
         # Test
         with self.assertLogs('cflib.crazyflie.apiservice', 'WARNING'):
-            wifi = self.sut.contract('bitcraze.wifi@1.0')
+            wifi = self.sut.contract('wifi@1.0')
         with self.assertRaises(ContractNotFoundError) as ctx, self.assertLogs('cflib.crazyflie.apiservice'):
-            self.sut.contract('bitcraze.radio@1.0')
+            self.sut.contract('radio@1.0')
 
         # Assert
         self.assertEqual('deck:bcCam', wifi.endpoint.path)
@@ -1483,13 +1483,13 @@ class ContractTest(ApiserviceTestBase):
 
     def test_ambiguous(self):
         # Fixture
-        self.fw.contracts[2] = [('wlan', 'bitcraze.wifi', 1, 4)]
+        self.fw.contracts[2] = [('wlan', 'wifi', 1, 4)]
 
         # Test
         with self.assertRaises(AmbiguousContractError) as ctx:
-            self.sut.contract('bitcraze.wifi@1.0')
-        found = self.sut.find_contracts('bitcraze.wifi@1.0')
-        on_cam = self.cam().contract('bitcraze.wifi@1.0')
+            self.sut.contract('wifi@1.0')
+        found = self.sut.find_contracts('wifi@1.0')
+        on_cam = self.cam().contract('wifi@1.0')
 
         # Assert
         self.assertEqual([('deck:bcCam', 'wifi'), ('deck:other', 'wlan')],
@@ -1508,7 +1508,7 @@ class ContractTest(ApiserviceTestBase):
 
     def test_endpoint_contract_not_found(self):
         with self.assertRaises(ContractNotFoundError):
-            self.cam().contract('bitcraze.radio@1.0')
+            self.cam().contract('radio@1.0')
 
     def test_invalid_spec_sends_nothing(self):
         # Fixture
@@ -1517,13 +1517,13 @@ class ContractTest(ApiserviceTestBase):
 
         # Test
         with self.assertRaises(ValueError):
-            self.sut.contract('bitcraze.wifi')
+            self.sut.contract('wifi')
 
         # Assert
         self.assertEqual(sent, len(self.fw.uplink))
 
     def test_empty_relative_path_raises(self):
-        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        wifi = self.sut.contract('wifi@1.0')
         with self.assertRaises(ValueError):
             wifi.get('')
 
@@ -1539,11 +1539,11 @@ class ContractTest(ApiserviceTestBase):
         # Test
         # Assert
         with self.assertRaises(ApiserviceDisconnectedError):
-            self.sut.contract('bitcraze.wifi@1.0')
+            self.sut.contract('wifi@1.0')
 
     def test_namespace_notifications(self):
         # Fixture
-        wifi = self.sut.contract('bitcraze.wifi@1.0')
+        wifi = self.sut.contract('wifi@1.0')
         received = []
         wifi.notified.add_callback(lambda path, value_: received.append((path, value_)))
         wifi.set_notify(True)
@@ -1557,7 +1557,7 @@ class ContractTest(ApiserviceTestBase):
 
         # Assert
         self.assertEqual([('state', 2)], received)
-        self.assertIs(wifi.notified, self.sut.contract('bitcraze.wifi@1.0').notified)
+        self.assertIs(wifi.notified, self.sut.contract('wifi@1.0').notified)
         self.assertIs(wifi.notify_lost, self.cam().notify_lost)
 
 

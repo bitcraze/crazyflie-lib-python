@@ -73,8 +73,8 @@ __all__ = ['Wifi', 'AccessPoint', 'IpInfo', 'WifiState', 'WifiFailReason', 'Wifi
 logger = logging.getLogger(__name__)
 
 # The contracts this module speaks
-WIFI_CONTRACT = 'bitcraze.wifi@1.0'
-NETWORK_CONTRACT = 'bitcraze.network@1.0'
+WIFI_CONTRACT = 'wifi@1.0'
+NETWORK_CONTRACT = 'network@1.0'
 
 # Interval of the polls of the deck state, in case a notification is lost
 POLL_INTERVAL = 0.5
@@ -90,7 +90,7 @@ _IPV4_STATE_UP = 2
 
 
 class WifiState(IntEnum):
-    """State of the WiFi link of the deck, the values of state in bitcraze.wifi.
+    """State of the WiFi link of the deck, the values of state in the wifi contract.
 
     DISCONNECTED is the contract's idle. Whether the deck has an address is
     not part of it: see ip_info(). FAILED is a join that failed or a network
@@ -103,7 +103,7 @@ class WifiState(IntEnum):
 
 
 class WifiFailReason(IntEnum):
-    """Why the link last failed, the values of fail_reason in bitcraze.wifi"""
+    """Why the link last failed, the values of fail_reason in the wifi contract"""
     NONE = 0
     AP_NOT_FOUND = 1
     AUTHENTICATION_FAILED = 2
@@ -144,7 +144,7 @@ class AccessPoint(NamedTuple):
 
 
 class IpInfo(NamedTuple):
-    """IPv4 settings of the deck in use, from bitcraze.network, each 0.0.0.0 without one"""
+    """IPv4 settings of the deck in use, from the network contract, each 0.0.0.0 without one"""
     ip: IPv4Address
     netmask: IPv4Address
     gateway: IPv4Address
@@ -274,7 +274,7 @@ class Wifi:
 
         The country decides which WiFi channels the deck may use. The codes are
         uppercase ISO 3166-1 codes, plus 'EU' for the European Union and 'WW'
-        for anywhere in the world; see the country list of the bitcraze.wifi
+        for anywhere in the world; see the country list of the wifi
         contract. The deck rejects any other code with EndpointError
         (INVALID_VALUE).
 

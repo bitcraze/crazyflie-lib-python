@@ -92,8 +92,8 @@ STEP_AUTO_EXPOSURE = bytes.fromhex('1a020014' + b'camera.auto_exposure'.hex() + 
 STEP_EXPOSURE = bytes.fromhex('1602000f' + b'camera.exposure'.hex() + '12029001')
 
 
-CONTRACTS_0_1 = [('storage', 'bitcraze.storage', 0, 1)]
-CONTRACTS_0_2 = [('storage', 'bitcraze.storage', 0, 2)]
+CONTRACTS_0_1 = [('storage', 'storage', 0, 1)]
+CONTRACTS_0_2 = [('storage', 'storage', 0, 2)]
 
 
 def contract_entry(namespace, contract_id, major, minor, flags=0):
@@ -105,7 +105,7 @@ def contract_entry(namespace, contract_id, major, minor, flags=0):
 class FakeStore:
     """The storage.* paths of cf:stm32, as the storage slice spec describes them.
 
-    It serves bitcraze.storage 0.1, and the paths 0.2 adds (streamed writes,
+    It serves storage 0.1, and the paths 0.2 adds (streamed writes,
     paged reads, storage.max_steps) when contracts gives a minor version
     of 2 or more, as the design note of large scripts describes them.
     """
@@ -155,7 +155,7 @@ class FakeStore:
     @property
     def streams(self):
         """True when the store serves 0.2: streamed writes and paged reads"""
-        return any(contract[1] == 'bitcraze.storage' and contract[3] >= 2 for contract in self.contracts)
+        return any(contract[1] == 'storage' and contract[3] >= 2 for contract in self.contracts)
 
     def handle(self, request):
         kind = request[0]
@@ -1712,7 +1712,7 @@ class StoreVersionTest(StorageTestBase):
         for minor in (1, 2):
             with self.subTest(minor=minor):
                 self.store.contracts = self._contracts(
-                    ('meta', 'bitcraze.meta', 3, 0), ('storage', 'bitcraze.storage', 0, minor, 0x80))
+                    ('meta', 'meta', 3, 0), ('storage', 'storage', 0, minor, 0x80))
                 self.sut.storage._disconnected()
                 self.sut.refresh_contracts()
                 self.assertEqual([], self.sut.storage.scripts())
@@ -1720,16 +1720,16 @@ class StoreVersionTest(StorageTestBase):
 
     def test_unknown_minor_of_major_0_is_refused(self):
         # A major 0 contract matches only its exact minor
-        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 0, 3))
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 0.3.*speaks 0.2 and 0.1'):
+        self.store.contracts = self._contracts(('storage', 'storage', 0, 3))
+        with self.assertRaisesRegex(StoreVersionError, 'storage 0.3.*speaks 0.2 and 0.1'):
             self.sut.storage.scripts()
 
     def test_other_major_is_refused(self):
         # Fixture
-        self.store.contracts = self._contracts(('storage', 'bitcraze.storage', 1, 0))
+        self.store.contracts = self._contracts(('storage', 'storage', 1, 0))
 
         # Test
-        with self.assertRaisesRegex(StoreVersionError, 'bitcraze.storage 1.0.*speaks 0.2 and 0.1') as cm:
+        with self.assertRaisesRegex(StoreVersionError, 'storage 1.0.*speaks 0.2 and 0.1') as cm:
             self.sut.storage.scripts()
 
         # Assert: refused before any storage request
@@ -1741,12 +1741,12 @@ class StoreVersionTest(StorageTestBase):
         self.assertEqual([], self.writes())
 
     def test_missing_contract_is_refused(self):
-        self.store.contracts = self._contracts(('meta', 'bitcraze.meta', 0, 1))
-        with self.assertRaisesRegex(StoreVersionError, 'does not serve bitcraze.storage'):
+        self.store.contracts = self._contracts(('meta', 'meta', 0, 1))
+        with self.assertRaisesRegex(StoreVersionError, 'does not serve storage'):
             self.sut.storage.free()
 
     def test_other_namespace_is_refused(self):
-        self.store.contracts = self._contracts(('store', 'bitcraze.storage', 0, 1))
+        self.store.contracts = self._contracts(('store', 'storage', 0, 1))
         with self.assertRaisesRegex(StoreVersionError, "under 'store'.*'storage'"):
             self.sut.storage.free()
         self.assertEqual(['meta.contract_count', 'meta.contract'],
@@ -1788,13 +1788,13 @@ class ReconnectTest(StorageTestBase):
 
     @staticmethod
     def _contracts_minor(minor):
-        return [('storage', 'bitcraze.storage', 0, minor)]
+        return [('storage', 'storage', 0, minor)]
 
 
 class ContractTargetTest(StorageTestBase):
     """Scripts with contract targets, which this library cannot write yet, are listed and reported"""
 
-    WIFI = ContractTarget('bitcraze.wifi', 1, 0)
+    WIFI = ContractTarget('wifi', 1, 0)
 
     def setUp(self):
         super().setUp()
@@ -1807,8 +1807,8 @@ class ContractTargetTest(StorageTestBase):
 
         # Assert
         self.assertEqual([('deck:bcCam', ''), (self.WIFI, '')], [(info.target, info.name) for info in scripts])
-        self.assertEqual(b'\x01\x0dbitcraze.wifi\x01\x00\x00', scripts[1].script_id)
-        self.assertEqual('contract bitcraze.wifi@1.0 (default): 23 B, crc 0x{:08x}'.format(zlib.crc32(STEP_EXPOSURE)),
+        self.assertEqual(b'\x01\x04wifi\x01\x00\x00', scripts[1].script_id)
+        self.assertEqual('contract wifi@1.0 (default): 23 B, crc 0x{:08x}'.format(zlib.crc32(STEP_EXPOSURE)),
                          str(scripts[1]))
 
     def test_run_all_completes_their_results(self):
@@ -1867,7 +1867,7 @@ def camera_script(script, steps=20, size=626):
 
 
 class StreamedStorageTest(StorageTestBase):
-    """bitcraze.storage 0.2: large scripts written in a session and read in pages"""
+    """storage 0.2: large scripts written in a session and read in pages"""
 
     def setUp(self):
         super().setUp()
@@ -2555,7 +2555,7 @@ class StreamedStorageTest(StorageTestBase):
 
         # Test
         with self.assertRaisesRegex(MessageTooLargeError, r'deck:bcCam/full is 661 bytes, at most 256: cf:stm32 '
-                                                          r'serves bitcraze.storage 0.1, which takes a script in one '
+                                                          r'serves storage 0.1, which takes a script in one '
                                                           r'request'):
             script.commit()
 

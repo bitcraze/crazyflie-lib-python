@@ -32,7 +32,7 @@ It contains:
 * a decoder for NOTIFY messages,
 * the fragmenter and reassembler used on the tunnel channel (channel 2),
 * the meta.contract entry decoder and the contract match rule,
-* the encodings of API storage (bitcraze.storage): script IDs, steps, and the
+* the encodings of API storage (contract storage): script IDs, steps, and the
   answers of storage.list, storage.read, storage.run and storage.results.
 """
 import re
@@ -495,7 +495,7 @@ class Reassembler:
         return None
 
 
-# API storage (contract bitcraze.storage on endpoint cf:stm32)
+# API storage (contract storage on endpoint cf:stm32)
 
 # Step flags bit 0: the value is secret and is masked on read-back
 STEP_SECRET = 0x01
@@ -715,10 +715,10 @@ def parse_contract_spec(spec):
     if isinstance(spec, ContractSpec):
         return spec
     if not isinstance(spec, str):
-        raise TypeError('A contract is a str such as \'bitcraze.wifi@1.0\'')
+        raise TypeError('A contract is a str such as \'wifi@1.0\'')
     match = _CONTRACT_SPEC_RE.fullmatch(spec)
     if match is None:
-        raise ValueError('{!r} is not a contract such as \'bitcraze.wifi@1.0\''.format(spec))
+        raise ValueError('{!r} is not a contract such as \'wifi@1.0\''.format(spec))
     major = int(match.group(2))
     minor = int(match.group(3) or 0)
     if major > 0xff or minor > 0xff:

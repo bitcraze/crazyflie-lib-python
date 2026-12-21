@@ -18,9 +18,9 @@ prints the changes an endpoint reports, see [Change notifications](#change-notif
 [examples/apiservice/apiservice_contracts.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/apiservice_contracts.py)
 lists the contracts the endpoints serve and reads a path through one, see [Contracts](#contracts).
 [examples/apiservice/stored_camera_settings.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/stored_camera_settings.py)
-stores Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
+stores WiFi Camera Deck settings in the Crazyflie, see [Stored settings](#stored-settings-api-storage).
 [examples/apiservice/wifi_connect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_connect.py)
-connects the camera deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
+connects the WiFi Camera Deck to a WiFi network with `cf.wifi`, see [WiFi](#wifi). It scans, lets the user pick a network
 and enter its password, sends the credentials to the deck, joins the network and prints the IP settings.
 [examples/apiservice/wifi_disconnect.py](https://github.com/bitcraze/crazyflie-lib-python/blob/master/examples/apiservice/wifi_disconnect.py)
 makes the deck leave the network.
@@ -191,10 +191,10 @@ Deleting a script and running the stored scripts work over any link.
 
 A deck forgets its settings when it powers down. *API storage* keeps them in the Crazyflie instead: a *script* of
 `set()` and `cmd()` steps for one endpoint, saved in the Crazyflie's EEPROM. The Crazyflie runs an endpoint's
-scripts each time that endpoint comes up, for example when the Camera Deck has booted, so the deck gets its
+scripts each time that endpoint comes up, for example when the WiFi Camera Deck has booted, so the deck gets its
 settings back without a client. The store is served by the Crazyflie itself, as the endpoint `cf:stm32`; a
 firmware without it has no such endpoint, and the calls below raise `UnknownEndpointError`. The first storage call
-of a connection checks that `cf:stm32` serves `storage` 0.1 or 0.2 (the versions in `STORE_VERSIONS`), under
+of a connection checks that `cf:stm32` serves `storage` 0.1, 0.2 or 0.3 (the versions in `STORE_VERSIONS`), under
 the namespace `storage`, and raises `StoreVersionError` otherwise: another version needs a newer cflib.
 
 ### Recording a script
@@ -238,7 +238,7 @@ with stored(cam, 'fixed_exposure') as script:
   `storage.delete()` and `unstore()` do not need the deck, so the scripts of a deck that is no longer attached can be
   deleted, with `storage.delete()` and its path. Reading, listing and running scripts also work at any time.
 * Each endpoint has a default script, named `''`, and can have named ones. Names use `a-z`, `0-9`, `_` and `.`,
-  at most 31 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
+  at most 40 characters, such as `fixed_exposure` or `camera.exposure`; `stored()` raises `ValueError` for other
   names. An endpoint's scripts run in alphabetical order of their names (byte order), the default script first.
 * `stored(endpoint, name='')` takes an `ApiserviceEndpoint`. Its path must be at most 27 printable ASCII
   characters, and it cannot be `cf:stm32`, the store itself: `stored()` raises `ValueError`.
@@ -252,22 +252,23 @@ repeat**, such as setting a value, not commands that start or toggle something.
 
 **Settings that depend on each other belong in one script.** Inside a script, the steps run in the order they were
 recorded, and a failed step skips the rest of the script. Between scripts, the only order is the alphabetical order
-of their names. For example, the Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
+of their names. For example, the WiFi Camera Deck rejects `camera.exposure` while `camera.auto_exposure` is on, so
 turning auto exposure off and setting the exposure go in one `stored()` script, as above. Stored as two single
 settings (below), they would run in the right order only because `camera.auto_exposure` happens to sort before
 `camera.exposure`, and the exposure would still be sent when turning auto exposure off had failed.
 
 Sizes are checked as each step is recorded, so a step that does not fit raises `MessageTooLargeError` at the line
-that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the Camera Deck),
-and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
+that adds it, and nothing is written. A step must fit the endpoint's `max_request` (85 bytes for the WiFi Camera
+Deck), and a script must fit the store's `max_script`. The first step reads these limits from the Crazyflie. The other
 limits depend on the version of `storage` that the firmware serves (`cf.apiservice.storage.version`, read
 by the first storage call of a connection):
 
 * **0.2 and later**: `max_script` is 1024 bytes of steps by default, and a script has at most `max_steps` steps
-  (40 by default). The full Camera Deck settings, 20 steps and about 630 bytes, fit. A script that fits one
-  `storage.write` request (below) is written with it. A larger one is written in a *write session* of several
-  requests: a begin, chunks of whole steps, and a commit. The old script stays stored, and is still the one run
-  when the deck comes up, until the last request of the session replaces it. Each chunk must fit the bridge's
+  (40 by default). The full WiFi Camera Deck settings, 35 steps and 927 bytes as `cf.camera.store_settings()`
+  stores them, fit. A script that fits one `storage.write` request (below) is written with it. A larger one is
+  written in a *write session* of several requests: a begin, chunks of whole steps, and a commit. The old script
+  stays stored, and is still the one run when the deck comes up, until the last request of the session replaces
+  it. Each chunk must fit the bridge's
   `max_message` (256 bytes by default) and what `cf:stm32` takes, so one step can be at most 229 bytes. A script
   is read back the same way, in pages of whole steps. This is all done by `commit()` and `read()`: the calls are
   the same as for a small script. **A write that fails keeps the old script**, whatever its size. The store has one
@@ -280,7 +281,7 @@ by the first storage call of a connection):
   counts**: with a long target path and a long name, a script has slightly less room than `max_script`.
 
 Some limits are firmware configuration or validation rules, and a later firmware may raise them: the name length
-(31) and target path length (27), `max_script`, `max_steps`, `max_message`, the store's byte budget and its number
+(40) and target path length (27), `max_script`, `max_steps`, `max_message`, the store's byte budget and its number
 of scripts.
 cflib checks the name and path rules itself when recording, and reads the others from the Crazyflie. What the store
 answers is decoded whatever the name and path lengths, so `scripts()` still lists scripts that a newer firmware
@@ -313,14 +314,16 @@ cam.unstore('camera.exposure')                                  # stop setting i
 * The script is named with the path itself: `camera.exposure` is stored as the script `camera.exposure`
   (`path_script_name()` in `cflib.crazyflie.apiservice_storage` gives it). Storing the same path again replaces
   its script, and `unstore()` deletes it (not an error when there is none).
-* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 31 characters. A path
+* The path must therefore follow the script name rules: `a-z`, `0-9`, `_` and `.`, at most 40 characters. A path
   outside them cannot use the shortcut: `set(..., stored=True)` and `unstore()` raise `ValueError`, naming the
   rule, before anything is sent. Record such a setting with `stored()` under a name instead.
 * A script recorded with `stored()` under a name equal to a path is the one the shortcut for that path replaces
   (and `unstore()` deletes): don't give other scripts the name of a path.
 * Each stored setting is its own script, so a value that the endpoint refuses at start-up only fails that path;
   the other settings are still applied. These scripts run after the default script, in alphabetical order with the
-  other named scripts: among single settings, in the order of their paths. Settings that depend on each other
+  other named scripts: among single settings, in the order of their paths. They run after the scripts for the
+  contracts the endpoint serves too, so a value stored for the endpoint wins over one stored for its contract, such as
+  `cf.camera.store_settings()` stores. Settings that depend on each other
   belong in one `stored()` script instead (see above).
 * They are ordinary scripts: `storage.scripts()` lists them under their paths, and
   `storage.read(cam, 'camera.exposure')` gives their one step.
@@ -358,7 +361,7 @@ A target is an `ApiserviceEndpoint` or an endpoint path such as `'deck:bcCam'`; 
 
 | Method | Description |
 |--------|-------------|
-| `stored(endpoint, name='')` | A new recorder, the same as `stored()` above. |
+| `stored(target, name='', *, every=False)` | A new recorder, the same as `stored()` above. `every` is for a script of a contract, see [Scripts for a contract](#scripts-for-a-contract). |
 | `scripts(timeout=None)` | The stored scripts, in run order, as `ScriptInfo(target, name, crc, size)`. `size` and `crc` are those of the steps as `read()` gets them, secret values masked. The list is read in pages by index, so a write by another client meanwhile can skip or repeat an entry. |
 | `read(target, name='', timeout=None)` | The steps of a script, as `Step` objects. Secret values are `None`. Empty for an unknown script. The CRC sent with the steps is checked: `UnexpectedResponseError` on a mismatch. From `storage` 0.2 the script is read in pages, each with the CRC of the whole script; when the script is rewritten between two pages, it is read again, once. |
 | `delete(target, name='', timeout=None)` | Delete a script. Deleting a script that does not exist is not an error. Works whether or not the target is online, so a path deletes the scripts of a deck that is no longer attached. After a timeout, whether the script was deleted is unknown: check with `scripts()`. |
@@ -374,7 +377,7 @@ milliseconds. An endpoint that answers *busy* gets the step again, unchanged, ev
 
 * a step that is busy for a while and then succeeds adds up to about 3 s;
 * a step answered busy throughout fails after about 3.0 s;
-* only when the last send gets no answer does a step take longer: about 4.1 s on the Camera Deck (its link times
+* only when the last send gets no answer does a step take longer: about 4.1 s on the WiFi Camera Deck (its link times
   out after 1 s), or about 8.1 s when the store's 5 s step guard ends it;
 * the first failed step stops its script, so a script takes at most one such failure.
 
@@ -402,6 +405,9 @@ own subclass of `EndpointError`, with the same `code` and `detail`:
 
 * `TargetOfflineError` (detail `target not online`, the endpoint path in `.target`): a script with steps targets
   an endpoint that is not online.
+* `TargetAmbiguousError` (detail `target ambiguous`, the `ContractTarget` in `.target`), storage 0.3: a script
+  for one endpoint of a contract while several endpoints serve it, see
+  [Scripts for a contract](#scripts-for-a-contract).
 * `StoreFullError` (detail `storage full`): the store has no slot or no bytes left in its budget for the script.
 * `PersistentStorageFullError`, a `StoreFullError` (detail `not enough room in persistent storage`): the
   Crazyflie's persistent storage has no room for the script. The store shares it with persistent parameters and
@@ -435,7 +441,8 @@ deck:bcCam/fixed_exposure:
 A `StepResult` has `ok`, `skipped` and `outcome` (`'OK'`, `'skipped'`, or the name of the error), and the raw
 `status` and `api_error`. `status` is 0 when the endpoint answered, or a firmware error number (`FirmwareErrno`):
 `ENOTCONN` when the endpoint was not ready, `ENOENT` when it does not exist, `ETIMEDOUT` when it did not answer,
-`ECANCELED` for a skipped step, and `EBUSY` (16) when the step was not sent because an earlier step, ended by the
+`ECANCELED` for a skipped step, `ENOTUNIQ` (80) when a script for one endpoint of a contract was not run because
+several serve it (see [Scripts for a contract](#scripts-for-a-contract)), and `EBUSY` (16) when the step was not sent because an earlier step, ended by the
 store's 5 s step guard, was still waiting for its answer. `api_error` is the endpoint's `ApiserviceErrorCode` when
 it refused the step, for example `BUSY` when it was still busy at the end of the retries.
 `results.failed()` lists the failed steps, skipped ones excluded.
@@ -444,11 +451,66 @@ A result without records is not a success: a script that never ran, or an unknow
 `ran` and `ok` are `False`. `RunResults.ok` is `False` too when it has no scripts at all, as after `run_all()` on
 an empty store.
 
-This library writes scripts for endpoint targets only. A store can also hold scripts for a *contract target*,
-every endpoint that serves a contract, written by a newer client. `scripts()` and `run_all()` list and report them
-with a `ContractTarget(contract_id, major, minor)` as their target, printed as for example
-`contract wifi@1.0`, and `results()` takes such a `ContractTarget`; `ScriptInfo.script_id` gives their raw
-script ID. The other calls take endpoint targets only (`TypeError`).
+### Scripts for a contract
+
+From `storage` 0.3, a script can target a *contract* rather than one endpoint. Record it with a
+`ContractBinding`, such as `cf.camera.binding()`, in place of the endpoint. Its paths are then relative to the
+contract:
+
+```python
+with cf.apiservice.storage.stored(cf.camera.binding()) as script:
+    script.set('auto_exposure', False)
+    script.set('exposure', 10000, ValueType.U32)
+```
+
+The Crazyflie sends the script to whichever endpoint serves the contract, with the namespace that endpoint mounts
+it at before each path: here `camera.auto_exposure` and `camera.exposure` on the WiFi Camera Deck. The script
+targets the version the binding was found with (`ContractBinding.spec`, `bcCam.camera@1.0` for `cf.camera`). An
+endpoint serves it when it has the same major and at least that minor, so a deck with `bcCam.camera` 1.2 runs it
+too. The namespace counts toward each step's size against the endpoint's `max_request`, as it is sent with it.
+
+When an endpoint comes up, the Crazyflie runs the scripts for the contracts it serves before the scripts for its
+path: the broadest scope first, so that a script for one deck can change what a script for its contract set, as a
+narrower CSS rule wins over a broader one. Scripts for every endpoint come first, then scripts for one endpoint, both
+by contract, then version, then name, and then the scripts of the endpoint path. `scripts()` lists them in that
+order.
+
+A script for a contract is for **one endpoint** by default: it runs only while a single ready endpoint serves the
+contract. This suits settings that must not go to two decks at once, such as the WiFi of a camera deck. While
+several endpoints serve the contract:
+
+* `commit()` raises `TargetAmbiguousError` and writes nothing;
+* the Crazyflie does not replay or run the script: each of its steps fails with `ENOTUNIQ` (80), and the console
+  says that the script is served by several endpoints and was not run.
+
+With `every=True` the script is for **every endpoint** that serves the contract, such as the same settings for an
+LED deck on top and one below (`led.ring` is a made-up contract for the example):
+
+```python
+leds = cf.apiservice.find_contracts('led.ring@1.0')[0]   # any of the bindings: the script is for the contract
+with cf.apiservice.storage.stored(leds, every=True) as script:
+    script.set('brightness', 128, ValueType.U8)
+```
+
+The Crazyflie replays it on each endpoint when that endpoint comes up, and `run()` runs it on each in turn. A
+commit checks it against each serving endpoint: each step must fit each endpoint's `max_request` with its
+namespace, and a step under a trusted-write contract needs USB if any of them protects the contract. The
+`RunResults` of a script has one set of step results: after a run on several endpoints, those of the first run
+that failed, or of the last run when all succeeded. `every=True` is for a `ContractBinding` only (`ValueError`
+otherwise). To reach one given deck among several, record a script for its endpoint instead.
+
+A write session of a large script (see above) is tied to the endpoints that served the contract when it started:
+when one comes up or goes away before the commit, the commit raises `TargetOfflineError` and writes nothing, or
+`TargetAmbiguousError` when a second endpoint now serves the contract of a script for one endpoint.
+
+`scripts()` and `run_all()` list and report these scripts with a `ContractTarget(contract_id, major, minor, every)`
+as their target, printed as for example `contract bcCam.camera@1.0`, or `contract led.ring@1.0 on every endpoint`.
+A script for one endpoint and a script for every endpoint of the same contract and name are two scripts.
+`read()`, `run()`, `results()` and `delete()` take a `ContractTarget` or a `ContractBinding` as their target; a
+`ContractBinding` names the script for one endpoint, so pass a `ContractTarget` with `every=True` for the other. A
+store older than 0.3 cannot write them:
+`commit()` raises `StoreVersionError`. Such a store deletes the scripts it cannot read at boot, so after a
+firmware downgrade they are gone.
 
 ## Values
 
@@ -473,7 +535,7 @@ say which one.
 
 ## WiFi
 
-`cf.wifi` configures the WiFi of a deck, such as the Camera Deck, on top of `cf.apiservice`. Each call runs the whole
+`cf.wifi` configures the WiFi of a deck, such as the WiFi Camera Deck, on top of `cf.apiservice`. Each call runs the whole
 exchange with the deck and returns the result, so a script does not use paths or encodings.
 
 ```python
@@ -559,6 +621,7 @@ Every exception derives from `ApiserviceError`, in `cflib.crazyflie.apiservice`.
 | `PersistentStorageFullError` | API storage: a script cannot be written because the Crazyflie's persistent storage has no room for it, even if `free()` shows room. A `StoreFullError`. In `cflib.crazyflie.apiservice_storage`. |
 | `StoreVersionError` | API storage: `cf:stm32` does not serve a `storage` version this library speaks. In `cflib.crazyflie.apiservice_storage`. |
 | `TargetOfflineError` | API storage: a script with steps cannot be written because its endpoint is not attached and ready (deletes work offline). An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
+| `TargetAmbiguousError` | API storage: a script for one endpoint of a contract cannot be written because several endpoints serve the contract. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteSessionLostError` | API storage: the store ended the write session of a large script before its commit: it was idle for 10 s, or the Crazyflie restarted or reformatted its storage. Nothing of the session was written; commit again. An `EndpointError`. In `cflib.crazyflie.apiservice_storage`. |
 | `WriteInterruptedError` | API storage: the write session of a large script timed out or lost its link before its commit was sent. Nothing was written, the old script is kept. The timeout or disconnect error is in `__cause__`. In `cflib.crazyflie.apiservice_storage`. |
 

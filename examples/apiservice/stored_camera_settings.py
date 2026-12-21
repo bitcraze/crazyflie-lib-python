@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
-Store Camera Deck settings in the Crazyflie, so that they are applied again
+Store WiFi Camera Deck settings in the Crazyflie, so that they are applied again
 each time the deck comes up, then run them now and read them back.
 
     python3 stored_camera_settings.py
@@ -76,11 +76,11 @@ def show_store(storage):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Store Camera Deck settings in the Crazyflie.')
+    parser = argparse.ArgumentParser(description='Store WiFi Camera Deck settings in the Crazyflie.')
     parser.add_argument('--uri', default=uri_helper.uri_from_env(default='radio://0/80/2M/E7E7E7E7E7'),
                         help='Crazyflie URI (default: CFLIB_URI or radio://0/80/2M/E7E7E7E7E7)')
     parser.add_argument('--name', default='fixed_exposure',
-                        help='script name: a-z, 0-9, _ and ., at most 31 characters (default: fixed_exposure)')
+                        help='script name: a-z, 0-9, _ and ., at most 40 characters (default: fixed_exposure)')
     parser.add_argument('--exposure', type=int, default=10000,
                         help='exposure time to store, in microseconds, 0 to 800000 (default: 10000, 10 ms)')
     parser.add_argument('--delete', action='store_true', help='delete the script instead')

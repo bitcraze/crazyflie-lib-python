@@ -149,6 +149,8 @@ class FirmwareErrno(IntEnum):
     EINVAL = 22
     EPROTO = 71
     EBADMSG = 77
+    # A script for one endpoint while several serve its contract (API storage)
+    ENOTUNIQ = 80
     ENOSYS = 88
     ECONNRESET = 104
     ENOBUFS = 105
@@ -420,7 +422,7 @@ class ApiserviceEndpoint:
         the path as script name (path_script_name()), replacing an earlier
         one, and then the SET is sent again, since a replay running in the
         store could have set the old stored value in between. The path must
-        be a valid script name (a-z, 0-9, _ and ., at most 31 bytes) and the
+        be a valid script name (a-z, 0-9, _ and ., at most 40 bytes) and the
         step must fit the store's limits, both checked before the first SET
         is sent (ValueError, MessageTooLargeError); a failed SET stores
         nothing. When the store refuses the script, SettingNotStoredError is
@@ -530,7 +532,7 @@ class ApiserviceEndpoint:
         Contract.satisfies() for the version rule.
         """
         spec = parse_contract_spec(contract)
-        return [ContractBinding(self, served) for served in self.contracts(timeout)
+        return [ContractBinding(self, served, spec) for served in self.contracts(timeout)
                 if served.satisfies(spec)]
 
     def contract(self, contract, timeout=None):
@@ -582,11 +584,19 @@ class ContractBinding:
     get('ssid') reads wifi.ssid. The calls are those of ApiserviceEndpoint,
     with the same timeouts and errors. A binding is valid for the connection
     it was found on.
+
+    spec is the ContractSpec the binding was found with, such as
+    bcCam.camera@1.0, or without one the version the endpoint serves. A
+    script stored for the binding targets that version, see
+    cflib.crazyflie.apiservice_storage.
     """
 
-    def __init__(self, endpoint, contract):
+    def __init__(self, endpoint, contract, spec=None):
         self.endpoint = endpoint
         self.contract = contract
+        if spec is None:
+            spec = ContractSpec(contract.contract_id, contract.major, contract.minor)
+        self.spec = spec
 
     @property
     def namespace(self):
@@ -764,7 +774,7 @@ class Apiservice:
                 logger.warning('API Service: contracts of %s skipped: %s', endpoint.path, e)
                 skipped.append((endpoint, e))
                 continue
-            bindings += [ContractBinding(endpoint, contract) for contract in contracts
+            bindings += [ContractBinding(endpoint, contract, spec) for contract in contracts
                          if spec is None or contract.satisfies(spec)]
         return bindings, skipped
 

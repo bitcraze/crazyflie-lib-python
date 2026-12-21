@@ -50,7 +50,7 @@ __all__ = ['ValueType', 'TypedValue', 'UnknownValue', 'MessageKind',
            'parse_response', 'decode_notify', 'fragment', 'Reassembler',
            'Contract', 'ContractSpec', 'parse_contract_spec', 'decode_contract',
            'CONTRACT_TRUSTED_WRITE', 'FRAGMENT_PAYLOAD_SIZE', 'MAX_FRAGMENTS', 'MAX_TUNNEL_MESSAGE',
-           'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_SCRIPT_NAME',
+           'Step', 'STEP_SECRET', 'STORE_ENDPOINT_PATH', 'MAX_TARGET_PATH', 'MAX_TARGET_CONTRACT_ID', 'MAX_SCRIPT_NAME',
            'check_script_name', 'check_step_path', 'ContractTarget', 'script_id_of',
            'encode_script_id', 'decode_script_id', 'encode_step', 'decode_step',
            'decode_steps',
@@ -503,12 +503,16 @@ STEP_SECRET = 0x01
 STORE_ENDPOINT_PATH = 'cf:stm32'
 # Longest endpoint path a script ID can hold
 MAX_TARGET_PATH = 27
+# Longest contract ID of a contract target, in bytes (storage 0.3)
+MAX_TARGET_CONTRACT_ID = 24
 # Longest script name, in bytes, for new scripts. A validation limit, not a
 # wire one: script IDs from the store are decoded whatever their name length.
-MAX_SCRIPT_NAME = 31
+MAX_SCRIPT_NAME = 40
 
 _TARGET_ENDPOINT = 0x00
-_TARGET_CONTRACT = 0x01
+# A contract target for the one endpoint that serves the contract, or for every one
+_TARGET_CONTRACT_ONE = 0x01
+_TARGET_CONTRACT_EVERY = 0x02
 _SCRIPT_NAME_RE = re.compile(r'[a-z0-9_.]*\Z')
 _STEP_KINDS = (MessageKind.SET, MessageKind.CMD)
 _LIST_RECORD_TAIL = struct.Struct('<IH')
@@ -556,21 +560,32 @@ class Step(NamedTuple):
 
 
 class ContractTarget(NamedTuple):
-    """A contract target of a script: every endpoint that serves this contract.
+    """A contract target of a script: the endpoints that serve this contract.
 
-    This library cannot write scripts for contract targets yet, but decodes
-    them in what the store lists and reports.
+    The store sends the script to an endpoint that serves contract_id at the
+    same major and at least this minor, with the namespace it mounts the
+    contract at before each step's path. Written with storage 0.3.
+
+    With every False, the script is for the one endpoint that serves the
+    contract, such as a deck's WiFi settings, which must not go to two decks:
+    while several serve it, the store does not write it (TargetAmbiguousError)
+    nor run it (its steps get ENOTUNIQ). With every True, it is for each
+    endpoint that serves the contract, such as two LED decks. every is part
+    of the script ID: the same contract and name with the other value is
+    another script.
     """
     contract_id: str
     major: int
     minor: int
+    every: bool = False
 
     def __str__(self):
-        return 'contract {}@{}.{}'.format(self.contract_id, self.major, self.minor)
+        text = 'contract {}@{}.{}'.format(self.contract_id, self.major, self.minor)
+        return text + ' on every endpoint' if self.every else text
 
 
 def check_script_name(name):
-    """Check the name of a new script: [a-z0-9_.], at most 31 bytes. '' is the default script."""
+    """Check the name of a new script: [a-z0-9_.], at most 40 bytes. '' is the default script."""
     if not isinstance(name, str):
         raise TypeError('Script name must be a str')
     if not _SCRIPT_NAME_RE.match(name):
@@ -587,12 +602,26 @@ def check_step_path(path):
 
 
 def encode_script_id(target, name=''):
-    """Encode the script ID of the script name of endpoint path target.
+    """Encode the script ID of the script name of target.
 
-    target must be printable ASCII (0x20..0x7e), 1 to 27 bytes, and not the
-    store's own endpoint cf:stm32. Raises ValueError otherwise.
+    target is an endpoint path, printable ASCII (0x20..0x7e), 1 to 27 bytes,
+    and not the store's own endpoint cf:stm32; or a ContractTarget, whose
+    contract ID is printable ASCII, 1 to 24 bytes, and whose version numbers
+    are 0 to 255. Raises ValueError otherwise.
     """
     check_script_name(name)
+    if isinstance(target, ContractTarget):
+        contract_id = encode_path(target.contract_id)
+        if len(contract_id) - 1 > MAX_TARGET_CONTRACT_ID:
+            raise ValueError('Contract ID {!r} is longer than {} bytes'.format(
+                target.contract_id, MAX_TARGET_CONTRACT_ID))
+        if any(c < 0x20 or c > 0x7e for c in contract_id[1:]):
+            raise ValueError('Contract ID {!r} must be printable ASCII'.format(target.contract_id))
+        if not (0 <= target.major <= 0xff and 0 <= target.minor <= 0xff):
+            raise ValueError('Contract versions are 0..255: {}'.format(target))
+        if not isinstance(target.every, bool):
+            raise TypeError('ContractTarget.every must be a bool, not {}'.format(type(target.every).__name__))
+        return script_id_of(target, name)
     path = encode_path(target)
     if len(path) - 1 > MAX_TARGET_PATH:
         raise ValueError('Endpoint path {!r} is longer than {} bytes'.format(target, MAX_TARGET_PATH))
@@ -611,7 +640,8 @@ def script_id_of(target, name):
     name = name.encode('ascii')
     if isinstance(target, ContractTarget):
         contract_id = target.contract_id.encode('ascii')
-        head = bytes((_TARGET_CONTRACT, len(contract_id))) + contract_id + bytes((target.major, target.minor))
+        target_type = _TARGET_CONTRACT_EVERY if target.every else _TARGET_CONTRACT_ONE
+        head = bytes((target_type, len(contract_id))) + contract_id + bytes((target.major, target.minor))
     else:
         head = bytes((_TARGET_ENDPOINT,)) + encode_path(target)
     return head + bytes((len(name),)) + name
@@ -621,7 +651,8 @@ def decode_script_id(buf, offset=0):
     """Decode the script ID at offset. Returns (target, name, offset after it).
 
     target is the endpoint path, or a ContractTarget for a contract target:
-    [0x01, id_len, contract_id, major, minor, name_len, name]. Any other
+    [0x01 or 0x02, id_len, contract_id, major, minor, name_len, name], 0x02
+    for every endpoint. Any other
     target type cannot be delimited and is malformed. The name and target
     rules for new scripts are not checked: a newer firmware may allow longer
     names or other characters, and its scripts still decode.
@@ -629,13 +660,12 @@ def decode_script_id(buf, offset=0):
     buf = bytes(buf)
     if offset >= len(buf):
         raise MalformedValueError('Script ID is missing')
-    # This contract target layout is the planned one, recorded in the shared
-    # storage spec; the firmware does not write contract targets yet.
-    if buf[offset] == _TARGET_CONTRACT:
+    if buf[offset] in (_TARGET_CONTRACT_ONE, _TARGET_CONTRACT_EVERY):
+        every = buf[offset] == _TARGET_CONTRACT_EVERY
         contract_id, offset = _decode_path(buf, offset + 1)
         if offset + 2 > len(buf):
             raise MalformedValueError('Contract target {} ends before its version'.format(contract_id))
-        target = ContractTarget(contract_id, buf[offset], buf[offset + 1])
+        target = ContractTarget(contract_id, buf[offset], buf[offset + 1], every)
         offset += 2
     elif buf[offset] == _TARGET_ENDPOINT:
         target, offset = _decode_path(buf, offset + 1)

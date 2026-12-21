@@ -24,7 +24,7 @@
 """
 API storage (cf.apiservice.storage): scripts of SET and CMD steps that the
 Crazyflie keeps in its EEPROM and replays to an endpoint each time that
-endpoint comes up, for example the Camera Deck settings after a power cycle.
+endpoint comes up, for example the WiFi Camera Deck settings after a power cycle.
 
 The store is the endpoint cf:stm32 (contract storage). A script is
 recorded on the client with stored(), then written by commit():
@@ -61,6 +61,7 @@ from .apiservice import ApiserviceEndpoint
 from .apiservice import ApiserviceError
 from .apiservice import ApiserviceErrorCode
 from .apiservice import ApiserviceTimeoutError
+from .apiservice import ContractBinding
 from .apiservice import CrazyflieApiserviceError
 from .apiservice import EndpointError
 from .apiservice import FirmwareErrno
@@ -79,6 +80,7 @@ from .apiservice_codec import decode_script_list
 from .apiservice_codec import decode_step
 from .apiservice_codec import encode_script_id
 from .apiservice_codec import encode_step
+from .apiservice_codec import MAX_SCRIPT_NAME
 from .apiservice_codec import NO_ARG
 from .apiservice_codec import script_id_of
 from .apiservice_codec import Step
@@ -89,7 +91,8 @@ from .apiservice_codec import ValueType
 __author__ = 'Bitcraze AB'
 __all__ = ['stored', 'path_script_name', 'Storage', 'StoredScript', 'Step', 'ContractTarget', 'ScriptInfo',
            'StepResult', 'ScriptResults', 'RunResults', 'ScriptNotFoundError', 'TargetOfflineError',
-           'StoreFullError', 'StoreVersionError', 'SettingNotStoredError', 'SettingStoreUnknownError',
+           'TargetAmbiguousError', 'StoreFullError', 'StoreVersionError', 'SettingNotStoredError',
+           'SettingStoreUnknownError',
            'PersistentStorageFullError', 'WriteSessionLostError', 'WriteInterruptedError',
            'STORE_ENDPOINT', 'STORE_CONTRACT', 'STORE_NAMESPACE', 'STORE_MAJOR', 'STORE_VERSIONS',
            'DEFAULT_STORE_TIMEOUT',
@@ -103,7 +106,7 @@ STORE_ENDPOINT = STORE_ENDPOINT_PATH
 STORE_CONTRACT = 'storage'
 STORE_NAMESPACE = 'storage'
 STORE_MAJOR = 0
-STORE_VERSIONS = ((STORE_MAJOR, 2), (STORE_MAJOR, 1))
+STORE_VERSIONS = ((STORE_MAJOR, 3), (STORE_MAJOR, 2), (STORE_MAJOR, 1))
 
 # The timeouts below cover the typical case, not the worst one: a client
 # timeout loses nothing, since the request is still served by the Crazyflie
@@ -114,7 +117,7 @@ STORE_VERSIONS = ((STORE_MAJOR, 2), (STORE_MAJOR, 1))
 # step answered busy is sent again unchanged every 100 ms, and never later
 # than 3 s after its first send, so a busy step adds up to about 3 s: one
 # answered busy throughout fails after about 3.0 s. Only when its last send
-# gets no answer does it take longer: about 4.1 s on the Camera Deck (1 s
+# gets no answer does it take longer: about 4.1 s on the WiFi Camera Deck (1 s
 # link timeout), or about 8.1 s when the store's 5 s step guard ends it. The
 # first failed step stops its script.
 #
@@ -142,6 +145,8 @@ _MAX_WRITE_REQUEST = _WRITE_OVERHEAD + 0xff
 # reads it back in pages (storage.read with a first step index), and gives
 # storage.max_steps
 _STREAM_MINOR = 2
+# The minor of storage that stores scripts for contract targets
+_CONTRACT_TARGET_MINOR = 3
 
 # Bytes of a storage.write_chunk request around its steps: 24 around the
 # argument, then the session token (u8) and the offset (u16). With 256-byte
@@ -207,6 +212,7 @@ class SettingStoreUnknownError(ApiserviceError):
 # exception. The firmware documentation and the shared storage spec declare
 # them stable, so they can be matched on.
 _TARGET_NOT_ONLINE = 'target not online'
+_TARGET_AMBIGUOUS = 'target ambiguous'
 _STORAGE_FULL = 'storage full'
 _NO_WRITE_SESSION = 'no write session'
 _NO_ROOM = 'not enough room in persistent storage'
@@ -227,6 +233,24 @@ class TargetOfflineError(EndpointError):
         self.target = target
         self.args = ('{} is not online: a script can only be written while its endpoint is attached and ready '
                      '({})'.format(target, detail),)
+
+
+class TargetAmbiguousError(EndpointError):
+    """The store refused to write a script for one endpoint: several serve its contract.
+
+    A script of a ContractBinding is for the one endpoint that serves the
+    contract, so that settings such as a deck's WiFi never go to two decks.
+    Write it once only one deck with the contract is attached, record it for
+    every endpoint (stored(..., every=True)), or record it for one deck's
+    endpoint. code (COMMAND_REJECTED) and detail are those of the
+    EndpointError the store answered; target is the ContractTarget.
+    """
+
+    def __init__(self, code, detail, target):
+        super().__init__(code, detail)
+        self.target = target
+        self.args = ('Several endpoints serve {}, and the script is for one: attach only one, store it for every '
+                     'endpoint, or store it for one endpoint ({})'.format(target, detail),)
 
 
 class StoreFullError(EndpointError):
@@ -445,46 +469,61 @@ def _results(groups):
                        for target, name, records in groups])
 
 
-def _target_path(target, allow_path):
+def _target_of(target, allow_path):
+    """The target of a script ID: an endpoint path, or a ContractTarget.
+
+    An ApiserviceEndpoint targets its path. A ContractBinding targets its
+    contract, at the version it was found with (ContractBinding.spec), on one
+    endpoint. With allow_path, an endpoint path or a ContractTarget is taken
+    as it is: a script for every endpoint is named by its ContractTarget.
+    """
     if isinstance(target, ApiserviceEndpoint):
         return target.path
-    if allow_path and isinstance(target, str):
+    if isinstance(target, ContractBinding):
+        return ContractTarget(target.spec.contract_id, target.spec.major, target.spec.minor)
+    if allow_path and isinstance(target, (str, ContractTarget)):
         return target
-    expected = 'an ApiserviceEndpoint or an endpoint path' if allow_path else 'an ApiserviceEndpoint'
-    raise TypeError('A script target must be {}, not {} (contract targets are not supported yet)'.format(
-        expected, type(target).__name__))
+    if allow_path:
+        expected = 'an ApiserviceEndpoint, a ContractBinding, an endpoint path or a ContractTarget'
+    else:
+        expected = 'an ApiserviceEndpoint or a ContractBinding'
+    raise TypeError('A script target must be {}, not {}'.format(expected, type(target).__name__))
 
 
 def path_script_name(path):
     """The script name that set(..., stored=True) uses for path: the path itself.
 
     The path must therefore also be a script name: a-z, 0-9, _ and ., at most
-    31 bytes. Otherwise ValueError names the rule it breaks, and the setting
-    cannot use the shortcut: record it with stored() under a name instead.
-    A script recorded with stored() under a name equal to a path is the one
-    the shortcut for that path replaces, and unstore() deletes.
+    MAX_SCRIPT_NAME (40) bytes. Otherwise ValueError names the rule it breaks,
+    and the setting cannot use the shortcut: record it with stored() under a
+    name instead. A script recorded with stored() under a name equal to a
+    path is the one the shortcut for that path replaces, and unstore() deletes.
     """
     check_step_path(path)
-    try:
-        check_script_name(path)
-    except ValueError as e:
-        error = e
+    if len(path) > MAX_SCRIPT_NAME:
+        rule = 'the path is {} characters, the limit is {}'.format(len(path), MAX_SCRIPT_NAME)
     else:
-        return path
-    # Raised outside the except block, so that it does not chain the original
-    raise ValueError('{!r} cannot be stored with stored=True, since its script is named with the path ({}); record '
-                     'it with stored() under a name instead'.format(path, error))
+        try:
+            check_script_name(path)
+            return path
+        except ValueError:
+            rule = "the path can only hold a-z, 0-9, '_' and '.'"
+    raise ValueError('Cannot store {!r} with stored=True: {}. Store it in a named script with stored() '
+                     'instead.'.format(path, rule))
 
 
-def stored(endpoint, name=''):
-    """Start recording the script name of endpoint, an ApiserviceEndpoint.
+def stored(target, name='', *, every=False):
+    """Start recording the script name of target, an ApiserviceEndpoint or a ContractBinding.
 
     Same as cf.apiservice.storage.stored(). A commit with steps needs the
-    endpoint to be online (attached and ready), or it raises
+    target to be online (attached and ready), or it raises
     TargetOfflineError; committing no steps deletes the script, online or not.
+    every=True, for a ContractBinding only, records a script for every
+    endpoint that serves the contract, see StoredScript.
     """
-    _target_path(endpoint, allow_path=False)
-    return endpoint._apiservice.storage.stored(endpoint, name)
+    _target_of(target, allow_path=False)
+    endpoint = target.endpoint if isinstance(target, ContractBinding) else target
+    return endpoint._apiservice.storage.stored(target, name, every=every)
 
 
 class StoredScript:
@@ -496,10 +535,27 @@ class StoredScript:
     block ends normally, unless nothing was recorded since an explicit
     commit() in the block, and discarded when it raises.
 
-    The target cannot be cf:stm32, the store itself (ValueError).
+    The target is an ApiserviceEndpoint, for a script of that endpoint, or a
+    ContractBinding, such as cf.camera.binding(), for a script of its
+    contract. It cannot be cf:stm32, the store itself (ValueError).
+
+    A script for a contract (storage 0.3) records paths relative to
+    the contract, such as 'exposure' for bcCam.camera. The Crazyflie sends it
+    to an endpoint that serves the contract at a matching version: the same
+    major and at least the minor of ContractBinding.spec. Each step is sent
+    with the namespace the endpoint mounts the contract at before its path,
+    such as camera.exposure, so its size counts the namespace too.
+
+    By default a script for a contract is for the one endpoint that serves
+    it, such as a deck's WiFi settings, which must not go to two decks:
+    while several serve the contract, commit() raises TargetAmbiguousError
+    and the Crazyflie does not run it. every=True makes it a script for
+    every endpoint that serves the contract, such as the same settings for
+    two LED decks: it runs on each, and must fit and be allowed on each. To
+    reach one given deck among several, record a script of its endpoint.
 
     name is '' for the target's default script, or a-z, 0-9, _ and ., at
-    most 31 bytes (ValueError otherwise). Scripts of one target replay in
+    most 40 bytes (ValueError otherwise). Scripts of one target replay in
     byte order of their names, the default script first.
 
     The first recorded step reads the size limits, once: the target
@@ -522,13 +578,23 @@ class StoredScript:
     no longer record or commit.
     """
 
-    def __init__(self, storage, endpoint, name=''):
-        self.target = _target_path(endpoint, allow_path=False)
+    def __init__(self, storage, target, name='', *, every=False):
+        if every and not isinstance(target, ContractBinding):
+            raise ValueError('every=True is for a script of a contract, from a ContractBinding')
+        self.target = _target_of(target, allow_path=False)
+        if every:
+            self.target = self.target._replace(every=True)
         self.name = name
-        # Checks the name and the target path
+        # Checks the name and the target
         self._script_id = encode_script_id(self.target, name)
         self._storage = storage
-        self._endpoint = endpoint
+        # Bytes the namespace and its '.' add to each step's path when it is sent
+        if isinstance(target, ContractBinding):
+            self._endpoint = target.endpoint
+            self._prefix = len(target.namespace) + 1
+        else:
+            self._endpoint = target
+            self._prefix = 0
         self._steps = []
         self._encoded = []
         self._size = 0
@@ -654,9 +720,13 @@ class StoredScript:
         if self._max_request is None:
             self._max_request = self._endpoint.status().max_request
         # 0 means the endpoint did not say
-        if self._max_request and len(request) > self._max_request:
-            raise MessageTooLargeError('Step {} ({}) is {} bytes, {} takes at most {}'.format(
-                len(self._steps), label, len(request), self.target, self._max_request))
+        sent = len(request) + self._prefix
+        if self._max_request and sent > self._max_request:
+            raise MessageTooLargeError('Step {} ({}) is {} bytes when sent, {} takes at most {}'.format(
+                len(self._steps), label, sent, self._endpoint.path, self._max_request))
+        if len(step.path) + self._prefix > 0xff:
+            raise MessageTooLargeError('Step {} ({}) has a path of {} bytes when sent, at most 255'.format(
+                len(self._steps), label, len(step.path) + self._prefix))
 
         encoded = encode_step(request)
         size = self._size + len(encoded)
@@ -701,7 +771,9 @@ class Storage:
     scripts() give the outcome afterwards.
 
     Targets are ApiserviceEndpoint objects or endpoint paths such as
-    'deck:bcCam'. name '' is the target's default script.
+    'deck:bcCam', or for a script of a contract a ContractBinding or a
+    ContractTarget, as scripts() lists it. name '' is the target's default
+    script.
     """
 
     def __init__(self, apiservice):
@@ -725,9 +797,9 @@ class Storage:
         self.version = None
         self._limits_cache = None
 
-    def stored(self, endpoint, name=''):
-        """Start recording the script name of endpoint, an ApiserviceEndpoint. See StoredScript."""
-        return StoredScript(self, endpoint, name)
+    def stored(self, target, name='', *, every=False):
+        """Start recording the script name of target, an ApiserviceEndpoint or a ContractBinding. See StoredScript."""
+        return StoredScript(self, target, name, every=every)
 
     def scripts(self, timeout=None):
         """The scripts in the store, in replay order, as a list of ScriptInfo.
@@ -770,7 +842,7 @@ class Storage:
             if steps is not None:
                 return steps
         raise UnexpectedResponseError('{} changed while it was being read, twice'.format(
-            _script_label(_target_path(target, allow_path=True), name)))
+            _script_label(_target_of(target, allow_path=True), name)))
 
     def delete(self, target, name='', timeout=None):
         """Delete a script. Deleting a script that does not exist is not an error.
@@ -781,7 +853,7 @@ class Storage:
         unknown: the store may still serve the request, so check with
         scripts().
         """
-        self._write(_target_path(target, allow_path=True), self._script_id(target, name), b'', timeout)
+        self._write(_target_of(target, allow_path=True), self._script_id(target, name), b'', timeout)
 
     def run(self, target, name='', timeout=None):
         """Run one script now. Returns RunResults with one ScriptResults.
@@ -791,7 +863,7 @@ class Storage:
         DEFAULT_RUN_TIMEOUT. After a timeout the run goes on in the Crazyflie;
         results() gives its outcome once it has ended.
         """
-        path = _target_path(target, allow_path=True)
+        path = _target_of(target, allow_path=True)
         script_id = self._script_id(target, name)
         deadline = self._deadline(timeout, DEFAULT_RUN_TIMEOUT)
         results = self._run(self._store(deadline), deadline, script_id)
@@ -840,14 +912,9 @@ class Storage:
         """Results of the last run of a script since the Crazyflie started.
 
         Returns RunResults with one ScriptResults, without steps (ran and ok
-        False) when the script never ran or is unknown. target can also be a
-        ContractTarget, as scripts() lists it.
+        False) when the script never ran or is unknown.
         """
-        if isinstance(target, ContractTarget):
-            check_script_name(name)
-            script_id = script_id_of(target, name)
-        else:
-            script_id = self._script_id(target, name)
+        script_id = self._script_id(target, name)
         deadline = self._deadline(timeout)
         return self._results(self._store(deadline), deadline, script_id)
 
@@ -955,7 +1022,7 @@ class Storage:
         new scripts: a newer firmware may store names this cflib would not
         create, and they must stay readable and deletable.
         """
-        path = _target_path(target, allow_path=True)
+        path = _target_of(target, allow_path=True)
         encode_script_id(path, '')  # checks the target only
         if not isinstance(name, str):
             raise TypeError('Script name must be a str')
@@ -1038,6 +1105,9 @@ class Storage:
     def _write(self, target, script_id, steps, timeout):
         deadline = self._deadline(timeout)
         store, version = self._store_version(deadline)
+        if isinstance(target, ContractTarget) and version[1] < _CONTRACT_TARGET_MINOR:
+            raise StoreVersionError('{} serves {} {}.{}, which cannot store a script for {}: update the Crazyflie '
+                                    'firmware'.format(STORE_ENDPOINT, STORE_CONTRACT, *version, target))
         try:
             limits = self._store_limits(store, version, deadline) if steps else None
             if limits is not None and _WRITE_OVERHEAD + len(script_id) + len(steps) > limits.max_write:
@@ -1049,6 +1119,8 @@ class Storage:
         except EndpointError as e:
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_NOT_ONLINE:
                 raise TargetOfflineError(e.code, e.detail, target) from None
+            if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _TARGET_AMBIGUOUS:
+                raise TargetAmbiguousError(e.code, e.detail, target) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _STORAGE_FULL:
                 raise StoreFullError(e.code, e.detail) from None
             if e.code == ApiserviceErrorCode.COMMAND_REJECTED and e.detail == _NO_ROOM:

@@ -22,23 +22,34 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """Tests of cf.camera against a mocked cf.apiservice"""
+import io
 import unittest
 from unittest.mock import MagicMock
+from unittest.mock import Mock
 from unittest.mock import patch
+
+import yaml
 
 from cflib.crazyflie.apiservice import AmbiguousContractError
 from cflib.crazyflie.apiservice import ApiserviceDisconnectedError
 from cflib.crazyflie.apiservice import ApiserviceErrorCode
+from cflib.crazyflie.apiservice import ApiserviceTimeoutError
 from cflib.crazyflie.apiservice import ContractNotFoundError
 from cflib.crazyflie.apiservice import EndpointError
 from cflib.crazyflie.apiservice import MalformedValueError
 from cflib.crazyflie.apiservice import TypedValue
 from cflib.crazyflie.apiservice import UnexpectedResponseError
 from cflib.crazyflie.apiservice import ValueType
+from cflib.crazyflie.apiservice_codec import Contract
+from cflib.crazyflie.apiservice_codec import ContractSpec
+from cflib.crazyflie.apiservice_codec import ContractTarget
+from cflib.crazyflie.apiservice_storage import ScriptInfo
 from cflib.crazyflie.camera import Camera
 from cflib.crazyflie.camera import CAMERA_CONTRACT
+from cflib.crazyflie.camera import CameraAmbiguousError
 from cflib.crazyflie.camera import CameraFraming
 from cflib.crazyflie.camera import CameraNotFoundError
+from cflib.crazyflie.camera import CameraSettingsFileError
 from cflib.crazyflie.camera import Factor
 from cflib.crazyflie.camera import GAMMA_INPUTS
 from cflib.crazyflie.camera import LensShadingGains
@@ -81,8 +92,11 @@ class LookupTest(CameraTestBase):
         with self.assertRaises(CameraNotFoundError):
             self.camera.endpoint()
 
-    def test_more_than_one_deck_raises_camera_not_found(self):
+    def test_more_than_one_deck_raises_camera_ambiguous(self):
         self.cf.apiservice.contract.side_effect = AmbiguousContractError(CAMERA_CONTRACT, [])
+        with self.assertRaises(CameraAmbiguousError):
+            self.camera.binding()
+        # Still a CameraNotFoundError, for callers that only catch that
         with self.assertRaises(CameraNotFoundError):
             self.camera.binding()
 
@@ -496,6 +510,284 @@ class CrazyflieAttributeTest(unittest.TestCase):
         from cflib.crazyflie import Crazyflie
         cf = Crazyflie()
         self.assertIsInstance(cf.camera, Camera)
+
+
+def full_values(camera, **changes):
+    """A valid value for every writable setting, by name"""
+    values = {}
+    for name, setting in camera.writable_settings().items():
+        if setting.value_type == ValueType.BOOL:
+            values[name] = False
+        elif setting.value_type != ValueType.BYTES:
+            values[name] = 1
+    values.update(framing=FRAMING, auto_exposure_zone_weights=ZONES, color_matrix=MATRIX, gamma=GAMMA,
+                  lens_shading_gains=LENS)
+    values.update(changes)
+    return values
+
+
+def settings_file(settings, contract=CAMERA_CONTRACT, file_type='camera_settings'):
+    """A settings file as text, settings as YAML holds them"""
+    return io.StringIO(yaml.safe_dump({'type': file_type, 'contract': contract,
+                                       'settings': settings}))
+
+
+class SettingsFileTest(CameraTestBase):
+
+    def write(self, values):
+        file = io.StringIO()
+        self.camera.write_settings_file(file, values)
+        file.seek(0)
+        return file
+
+    def test_round_trip(self):
+        values = full_values(self.camera)
+        self.assertEqual(values, self.camera.read_settings_file(self.write(values)))
+
+    def test_file_names_its_type_and_versions(self):
+        data = yaml.safe_load(self.write({'color': True}))
+        self.assertEqual({'type': 'camera_settings', 'contract': 'bcCam.camera@1.0',
+                          'settings': {'color': True}}, data)
+
+    def test_compound_values_are_plain_yaml(self):
+        data = yaml.safe_load(self.write({'framing': FRAMING, 'lens_shading_gains': LENS, 'gamma': GAMMA}))
+        self.assertEqual({'x': 16, 'y': 8, 'width': 640, 'height': 480}, data['settings']['framing']['crop'])
+        self.assertEqual([0, 1, 2, 3], data['settings']['lens_shading_gains']['red'])
+        self.assertEqual(list(GAMMA), data['settings']['gamma'])
+
+    def test_some_settings_are_enough(self):
+        self.assertEqual({'color': True}, self.camera.read_settings_file(settings_file({'color': True})))
+
+    def test_values_come_in_the_order_to_set_them(self):
+        values = self.camera.read_settings_file(settings_file({'exposure': 5, 'auto_exposure': False}))
+        self.assertEqual(['auto_exposure', 'exposure'], list(values))
+
+    def test_bad_files_are_refused(self):
+        cases = {
+            'not yaml': io.StringIO('a: [b'),
+            'not a dict': io.StringIO('- 1'),
+            'other type': settings_file({}, file_type='persistent_param_state'),
+            'bad contract': settings_file({}, contract='bcCam.camera'),
+            'other contract': settings_file({}, contract='wifi@0.1'),
+            'newer minor': settings_file({}, contract='bcCam.camera@1.1'),
+            'other major': settings_file({}, contract='bcCam.camera@2.0'),
+            'no settings': settings_file(None),
+            'unknown name': settings_file({'color': True, 'colour': True}),
+            'read-only setting': settings_file({'frame_rate': 30}),
+            'out of range': settings_file({'saturation': 300}),
+            'int for a bool': settings_file({'color': 1}),
+            'bool for an int': settings_file({'saturation': True}),
+            'framing without scale': settings_file({'framing': {'crop': {'x': 0, 'y': 0, 'width': 1, 'height': 1},
+                                                                'skip': {'x': 1, 'y': 1},
+                                                                'binning': {'x': 1, 'y': 1}}}),
+            'framing as a list': settings_file({'framing': [1, 2]}),
+            'short gamma': settings_file({'gamma': [1, 2, 3]}),
+        }
+        for case, file in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaises(CameraSettingsFileError):
+                    self.camera.read_settings_file(file)
+
+    def test_unknown_names_are_listed(self):
+        with self.assertRaisesRegex(CameraSettingsFileError, 'colour, frame_rate'):
+            self.camera.read_settings_file(settings_file({'colour': True, 'frame_rate': 30}))
+
+
+class ImportSettingsTest(CameraTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.binding.contract = Contract('camera', 'bcCam.camera', 1, 2)
+
+    def import_values(self, values):
+        file = io.StringIO()
+        self.camera.write_settings_file(file, values)
+        file.seek(0)
+        return self.camera.import_settings(file, timeout=2)
+
+    def test_sets_every_value_live_and_stores_nothing(self):
+        values = full_values(self.camera)
+        self.assertEqual({}, self.import_values(values))
+        self.assertEqual(len(values), self.binding.set.call_count)
+        for call in self.binding.set.call_args_list:
+            self.assertEqual({}, call.kwargs)
+        self.cf.apiservice.storage.stored.assert_not_called()
+
+    def test_manual_values_of_an_auto_mode_that_is_on_are_left_out(self):
+        self.import_values(full_values(self.camera, auto_exposure=True, auto_white_balance=True))
+        sent = [call.args[0] for call in self.binding.set.call_args_list]
+        for name in ('exposure', 'gain_analog', 'gain_digital', 'white_balance_red_gain', 'white_balance_blue_gain'):
+            self.assertNotIn(name, sent)
+        self.assertIn('auto_exposure', sent)
+
+    def test_a_rejected_value_does_not_stop_the_others(self):
+        def reject_saturation(path, *args, **kwargs):
+            if path == 'saturation':
+                raise EndpointError(ApiserviceErrorCode.INVALID_VALUE, 'no')
+        self.binding.set.side_effect = reject_saturation
+
+        errors = self.import_values(full_values(self.camera))
+
+        self.assertEqual(['saturation'], list(errors))
+        self.assertIn('sharpness', [call.args[0] for call in self.binding.set.call_args_list])
+
+    def test_a_bad_file_sends_nothing(self):
+        with self.assertRaises(CameraSettingsFileError):
+            self.camera.import_settings(settings_file({'color': True, 'saturation': 300}))
+        self.binding.set.assert_not_called()
+
+    def test_a_deck_with_an_older_minor_is_refused(self):
+        self.binding.contract = Contract('camera', 'bcCam.camera', 1, 0)
+        with patch('cflib.crazyflie.camera.CAMERA_CONTRACT', 'bcCam.camera@1.1'):
+            with self.assertRaisesRegex(CameraSettingsFileError, 'serves 1.0'):
+                self.camera.import_settings(settings_file({'color': True}, contract='bcCam.camera@1.1'))
+        self.binding.set.assert_not_called()
+
+    def test_without_the_deck(self):
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.import_settings(settings_file({'color': True}))
+
+
+class StorageTestBase(CameraTestBase):
+    """A WiFi Camera Deck serving bcCam.camera 1.2 at camera, found as 1.0, and a store with scripts"""
+
+    OURS = ContractTarget('bcCam.camera', 1, 0)
+
+    def setUp(self):
+        super().setUp()
+        self.binding.spec = ContractSpec('bcCam.camera', 1, 0)
+        self.binding.contract = Contract('camera', 'bcCam.camera', 1, 2, 0)
+        self.binding.namespace = 'camera'
+        self.endpoint.path = 'deck:bcCam'
+        self.storage = self.cf.apiservice.storage
+        self.script = self.storage.stored.return_value
+        self.storage.scripts.return_value = []
+        self.steps = {}
+        self.storage.read.side_effect = lambda target, name, timeout: [
+            Mock(path=path) for path in self.steps[(target, name)]]
+        self.deck_values = full_values(self.camera)
+        self.camera._read_writable = Mock(side_effect=lambda timeout: dict(self.deck_values))
+
+    def stored_script(self, target, name, paths):
+        self.steps[(target, name)] = paths
+        return ScriptInfo(target, name, 0, 10)
+
+
+class StoreSettingsTest(StorageTestBase):
+
+    def test_stores_every_value_the_deck_has_in_the_contract_script(self):
+        result = self.camera.store_settings(timeout=2)
+
+        self.storage.stored.assert_called_once_with(self.binding)
+        sent = [call.args[0] for call in self.script.set.call_args_list]
+        self.assertEqual(list(self.deck_values), sent)
+        self.assertIn(unittest.mock.call('framing', FRAMING_BYTES, ValueType.BYTES), self.script.set.call_args_list)
+        self.script.commit.assert_called_once_with(2)
+        self.assertEqual(self.deck_values, result.values)
+        self.assertEqual({}, result.overridden)
+
+    def test_manual_values_of_an_auto_mode_that_is_on_are_left_out(self):
+        self.deck_values = full_values(self.camera, auto_exposure=True)
+        result = self.camera.store_settings()
+        sent = [call.args[0] for call in self.script.set.call_args_list]
+        self.assertNotIn('exposure', sent)
+        self.assertNotIn('exposure', result.values)
+        self.assertIn('white_balance_red_gain', sent)
+
+    def test_deletes_nothing_and_reports_what_overrides_the_stored_settings(self):
+        single_setting = self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure'])
+        mixed = self.stored_script('deck:bcCam', 'mixed', ['camera.color', 'wifi.ssid'])
+        wifi = self.stored_script('deck:bcCam', 'wifi', ['wifi.ssid'])
+        other_deck = self.stored_script('deck:other', '', ['camera.color'])
+        every = self.stored_script(self.OURS._replace(every=True), '', ['exposure'])
+        named = self.stored_script(self.OURS, 'night', ['exposure', 'restart'])
+        newer = self.stored_script(ContractTarget('bcCam.camera', 1, 1), '', ['color'])
+        not_served = self.stored_script(ContractTarget('bcCam.camera', 1, 3), '', ['color'])
+        other_contract = self.stored_script(ContractTarget('wifi', 0, 1), '', ['ssid'])
+        self.storage.scripts.return_value = [every, ScriptInfo(self.OURS, '', 0, 10), named, newer, not_served,
+                                             other_contract, single_setting, mixed, wifi, other_deck]
+
+        result = self.camera.store_settings()
+
+        self.storage.delete.assert_not_called()
+        self.assertEqual({'exposure': [named, single_setting], 'restart': [named], 'color': [newer, mixed]},
+                         result.overridden)
+
+    def test_overridden_settings_without_storing(self):
+        single_setting = self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure'])
+        self.storage.scripts.return_value = [ScriptInfo(self.OURS, '', 0, 10), single_setting]
+
+        self.assertEqual({'exposure': [single_setting]}, self.camera.overridden_settings())
+        self.storage.stored.assert_not_called()
+
+    def test_an_error_after_storing_does_not_raise(self):
+        self.storage.scripts.side_effect = ApiserviceTimeoutError('no answer')
+
+        result = self.camera.store_settings()
+
+        self.script.commit.assert_called_once()
+        self.assertEqual(self.deck_values, result.values)
+        self.assertIsNone(result.overridden)
+
+    def test_a_failed_commit_raises(self):
+        self.script.commit.side_effect = EndpointError(ApiserviceErrorCode.COMMAND_REJECTED, 'storage full')
+        with self.assertRaises(EndpointError):
+            self.camera.store_settings()
+        self.storage.scripts.assert_not_called()
+
+    def test_without_the_deck(self):
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.store_settings()
+        self.storage.stored.assert_not_called()
+
+
+class UnstoreSettingsTest(StorageTestBase):
+
+    def scripts(self):
+        return {
+            'ours': self.stored_script(self.OURS, '', ['color']),
+            'ours_older_cflib': self.stored_script(ContractTarget('bcCam.camera', 0, 9), '', ['color']),
+            'named': self.stored_script(self.OURS, 'night', ['exposure']),
+            'every': self.stored_script(self.OURS._replace(every=True), '', ['exposure']),
+            'single_setting': self.stored_script('deck:bcCam', 'camera.exposure', ['camera.exposure']),
+            'mixed': self.stored_script('deck:bcCam', 'mixed', ['camera.color', 'wifi.ssid']),
+            'wifi': self.stored_script('deck:bcCam', 'wifi', ['wifi.ssid']),
+            'other_deck': self.stored_script('deck:other', '', ['camera.color']),
+            'wifi_contract': self.stored_script(ContractTarget('wifi', 0, 1), '', ['ssid']),
+        }
+
+    def deleted(self):
+        return [ScriptInfo(call.args[0], call.args[1], 0, 10) for call in self.storage.delete.call_args_list]
+
+    def test_unstore_deletes_only_the_stored_settings(self):
+        scripts = self.scripts()
+        self.storage.scripts.return_value = list(scripts.values())
+        self.remove_deck()
+
+        removed = self.camera.unstore_settings()
+
+        self.assertEqual([scripts['ours'], scripts['ours_older_cflib']], removed)
+        self.assertEqual(removed, self.deleted())
+
+    def test_unstore_all_deletes_every_camera_only_script(self):
+        scripts = self.scripts()
+        self.storage.scripts.return_value = list(scripts.values())
+
+        result = self.camera.unstore_all_settings()
+
+        self.assertEqual([scripts[name] for name in ('ours', 'ours_older_cflib', 'named', 'every',
+                                                     'single_setting')], result.removed)
+        self.assertEqual(result.removed, self.deleted())
+        self.assertEqual([scripts['mixed']], result.kept)
+
+    def test_unstore_all_needs_the_deck(self):
+        self.storage.scripts.return_value = list(self.scripts().values())
+        self.remove_deck()
+        with self.assertRaises(CameraNotFoundError):
+            self.camera.unstore_all_settings()
+        self.storage.delete.assert_not_called()
 
 
 if __name__ == '__main__':
